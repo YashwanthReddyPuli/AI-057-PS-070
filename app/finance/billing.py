@@ -1,0 +1,307 @@
+"""Monthly billing, adjustments, and append-only payments (FIN-BR-09, 12; DEC-008, DEC-009)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
+
+from app.dal.json_store import (
+    BILLS_FILE,
+    PAYMENTS_FILE,
+    JsonStore,
+    fmt_money,
+    money,
+    next_month_due_date,
+    parse_date,
+    parse_datetime,
+    require_non_empty,
+    validate_month,
+)
+from app.exceptions import (
+    DuplicateBillError,
+    DuplicatePaymentError,
+    InvalidAmountError,
+    MissingMessDataError,
+    RecordNotFoundError,
+    ValidationError,
+)
+from app.integration.contracts import MessSummary
+
+
+class BillingService:
+    """Manages bills.json and append-only bill payments/reversals in payments.json."""
+
+    def __init__(self, store: JsonStore) -> None:
+        self.store = store
+
+    def generate_bill(
+        self,
+        student_id: str,
+        month: str,
+        rent_charge: Any,
+        mess_summary: MessSummary | dict[str, Any] | None,
+        *,
+        due_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregate rent + mess - rebate + guest + extras into a unique monthly bill."""
+        sid = require_non_empty(student_id, "student_id")
+        period = validate_month(month)
+        rent = money(rent_charge)
+
+        if mess_summary is None:
+            raise MissingMessDataError(f"Mess summary missing for {sid} ({period}).")
+        if isinstance(mess_summary, MessSummary):
+            raw_mess = {
+                "mess_fee": mess_summary.mess_fee,
+                "rebate": mess_summary.rebate,
+                "guest": mess_summary.guest,
+                "extras": mess_summary.extras,
+                "flags": list(mess_summary.flags),
+            }
+        elif isinstance(mess_summary, dict):
+            raw_mess = mess_summary
+        else:
+            raise MissingMessDataError(f"Invalid mess summary type for {sid} ({period}).")
+
+        # Never silently convert missing mess fields to zero (SDD Section 3.2).
+        for field in ("mess_fee", "rebate", "guest", "extras"):
+            if field not in raw_mess or raw_mess[field] is None:
+                raise MissingMessDataError(f"Missing required mess field '{field}' for {sid} ({period}).")
+
+        mess_fee = money(raw_mess["mess_fee"])
+        rebate = money(raw_mess["rebate"])
+        guest = money(raw_mess["guest"])
+        extras = money(raw_mess["extras"])
+        total = money(rent + mess_fee - rebate + guest + extras, allow_negative=True)
+        if total < Decimal("0.00"):
+            raise InvalidAmountError(f"Computed bill total cannot be negative ({fmt_money(total)}).")
+
+        bills = self.store.load(BILLS_FILE)
+        bill_id = f"BILL-{period}-{sid}"
+        if any(b["bill_id"] == bill_id for b in bills):
+            raise DuplicateBillError(f"Bill {bill_id} already exists. Use an adjustment/credit note for corrections.")
+
+        due_str = parse_date(due_date).isoformat() if due_date else next_month_due_date(period)
+        record = {
+            "bill_id": bill_id,
+            "record_type": "BILL",
+            "original_bill_id": None,
+            "student_id": sid,
+            "month": period,
+            "rent": fmt_money(rent),
+            "mess": fmt_money(mess_fee),
+            "rebate": fmt_money(rebate),
+            "guest": fmt_money(guest),
+            "extras": fmt_money(extras),
+            "total": fmt_money(total),
+            "paid": "0.00",
+            "due_date": due_str,
+            "status": "PAID" if total == Decimal("0.00") else "UNPAID",
+            "flags": list(raw_mess.get("flags", [])),
+            "reason": None,
+        }
+        bills.append(record)
+        self.store.save(BILLS_FILE, bills)
+        return record
+
+    def create_adjustment(
+        self,
+        original_bill_id: str,
+        amount: Any,
+        reason: str,
+        *,
+        record_type: str = "CREDIT_NOTE",
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Append a CREDIT_NOTE or ADJUSTMENT linked to original_bill_id (DEC-009)."""
+        orig_id = require_non_empty(original_bill_id, "original_bill_id")
+        why = require_non_empty(reason, "reason")
+        rtype = record_type.strip().upper()
+        if rtype not in ("CREDIT_NOTE", "ADJUSTMENT"):
+            raise ValidationError(f"record_type must be CREDIT_NOTE or ADJUSTMENT, got {record_type!r}.")
+
+        bills = self.store.load(BILLS_FILE)
+        orig = next((b for b in bills if b["bill_id"] == orig_id and b.get("record_type", "BILL") == "BILL"), None)
+        if orig is None:
+            raise RecordNotFoundError(f"Original bill not found: {orig_id}")
+
+        if rtype == "CREDIT_NOTE":
+            signed_amt = -money(amount, allow_zero=False)
+        else:
+            signed_amt = money(amount, allow_negative=True, allow_zero=False)
+
+        current_total = self._bill_adjusted_total(bills, orig_id)
+        if current_total + signed_amt < Decimal("0.00"):
+            raise InvalidAmountError(
+                f"{rtype} of {fmt_money(signed_amt)} would reduce bill {orig_id} total below 0.00."
+            )
+
+        seq = sum(1 for b in bills if b.get("original_bill_id") == orig_id) + 1
+        adj = {
+            "bill_id": f"{'CR' if rtype == 'CREDIT_NOTE' else 'ADJ'}-{orig_id}-{seq}",
+            "record_type": rtype,
+            "original_bill_id": orig_id,
+            "student_id": orig["student_id"],
+            "month": orig["month"],
+            "rent": "0.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": fmt_money(signed_amt),
+            "paid": "0.00",
+            "due_date": orig["due_date"],
+            "status": "APPLIED",
+            "flags": [],
+            "reason": why,
+            "created_at": parse_date(created_at).isoformat() if created_at else orig["due_date"],
+        }
+        bills.append(adj)
+        self._sync_bill_status(bills, self.store.load(PAYMENTS_FILE), orig_id)
+        self.store.save(BILLS_FILE, bills)
+        return adj
+
+    def _bill_adjusted_total(self, bills: list[dict[str, Any]], bill_id: str) -> Decimal:
+        total = Decimal("0.00")
+        for b in bills:
+            if b["bill_id"] == bill_id or b.get("original_bill_id") == bill_id:
+                total += money(b["total"], allow_negative=True)
+        return money(total, allow_negative=True)
+
+    def _net_payments_for_bill(self, payments: list[dict[str, Any]], bill_id: str) -> Decimal:
+        paid = Decimal("0.00")
+        for p in payments:
+            if p["target_type"] == "BILL" and p["target_id"] == bill_id:
+                paid += money(p["amount"], allow_negative=True)
+        return money(paid, allow_negative=True)
+
+    def _sync_bill_status(
+        self, bills: list[dict[str, Any]], payments: list[dict[str, Any]], bill_id: str
+    ) -> Decimal:
+        orig = next((b for b in bills if b["bill_id"] == bill_id), None)
+        if orig is None:
+            raise RecordNotFoundError(f"Bill not found: {bill_id}")
+        adj_total = self._bill_adjusted_total(bills, bill_id)
+        net_paid = self._net_payments_for_bill(payments, bill_id)
+        balance = money(max(Decimal("0.00"), adj_total - net_paid))
+        orig["paid"] = fmt_money(max(Decimal("0.00"), net_paid))
+        if balance == Decimal("0.00"):
+            orig["status"] = "PAID"
+        elif net_paid > Decimal("0.00"):
+            orig["status"] = "PARTIAL"
+        else:
+            orig["status"] = "UNPAID"
+        return balance
+
+    def get_bill_balance(self, bill_id: str) -> Decimal:
+        bid = require_non_empty(bill_id, "bill_id")
+        bills = self.store.load(BILLS_FILE)
+        if not any(b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL" for b in bills):
+            raise RecordNotFoundError(f"Bill not found: {bid}")
+        payments = self.store.load(PAYMENTS_FILE)
+        return money(max(Decimal("0.00"), self._bill_adjusted_total(bills, bid) - self._net_payments_for_bill(payments, bid)))
+
+    def record_bill_payment(
+        self,
+        bill_id: str,
+        amount: Any,
+        paid_at: str | datetime,
+        *,
+        payment_id: str | None = None,
+        mode: str = "UNSPECIFIED",
+    ) -> dict[str, Any]:
+        """Record a full or partial bill payment (append-only, duplicate-checked)."""
+        bid = require_non_empty(bill_id, "bill_id")
+        paid_amt = money(amount, allow_zero=False)
+        ts = parse_datetime(paid_at).isoformat(timespec="seconds")
+
+        bills = self.store.load(BILLS_FILE)
+        orig = next((b for b in bills if b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL"), None)
+        if orig is None:
+            raise RecordNotFoundError(f"Bill not found: {bid}")
+
+        payments = self.store.load(PAYMENTS_FILE)
+        pid = (
+            payment_id.strip()
+            if payment_id
+            else f"PAY-{bid}-{sum(1 for p in payments if p['target_type'] == 'BILL' and p['target_id'] == bid) + 1}"
+        )
+        if any(p["payment_id"] == pid for p in payments):
+            raise DuplicatePaymentError(f"Payment ID {pid} already exists.")
+
+        reversed_ids = {p["original_record_id"] for p in payments if p.get("record_type") == "REVERSAL"}
+        for p in payments:
+            if (
+                p["target_type"] == "BILL"
+                and p["target_id"] == bid
+                and p.get("record_type") == "PAYMENT"
+                and p["payment_id"] not in reversed_ids
+                and money(p["amount"]) == paid_amt
+                and p["timestamp"] == ts
+            ):
+                raise DuplicatePaymentError(
+                    f"Duplicate payment detected for {bid} ({fmt_money(paid_amt)} at {ts})."
+                )
+
+        balance = money(max(Decimal("0.00"), self._bill_adjusted_total(bills, bid) - self._net_payments_for_bill(payments, bid)))
+        if paid_amt > balance:
+            raise InvalidAmountError(
+                f"Overpayment rejected for {bid}: payment {fmt_money(paid_amt)} exceeds balance {fmt_money(balance)}."
+            )
+
+        rec = {
+            "payment_id": pid,
+            "student_id": orig["student_id"],
+            "target_type": "BILL",
+            "target_id": bid,
+            "record_type": "PAYMENT",
+            "amount": fmt_money(paid_amt),
+            "mode": mode,
+            "timestamp": ts,
+            "original_record_id": None,
+            "reason": "Monthly bill payment",
+        }
+        payments.append(rec)
+        self.store.save(PAYMENTS_FILE, payments)
+        self._sync_bill_status(bills, payments, bid)
+        self.store.save(BILLS_FILE, bills)
+        return rec
+
+    def reverse_payment(
+        self, original_payment_id: str, reason: str, reversed_at: str | datetime
+    ) -> dict[str, Any]:
+        """Append a compensating REVERSAL record without modifying the original (DEC-008)."""
+        orig_pid = require_non_empty(original_payment_id, "original_payment_id")
+        why = require_non_empty(reason, "reason")
+        ts = parse_datetime(reversed_at).isoformat(timespec="seconds")
+
+        payments = self.store.load(PAYMENTS_FILE)
+        orig = next((p for p in payments if p["payment_id"] == orig_pid and p.get("record_type") == "PAYMENT"), None)
+        if orig is None:
+            raise RecordNotFoundError(f"Original payment not found: {orig_pid}")
+        if any(p.get("original_record_id") == orig_pid and p.get("record_type") == "REVERSAL" for p in payments):
+            raise DuplicatePaymentError(f"Payment {orig_pid} has already been reversed.")
+        if orig["target_type"] not in ("BILL", "PENALTY"):
+            raise ValidationError("Only BILL and PENALTY payment reversals are supported by BillingService.")
+
+        rev = {
+            "payment_id": f"REV-{orig_pid}",
+            "student_id": orig["student_id"],
+            "target_type": orig["target_type"],
+            "target_id": orig["target_id"],
+            "record_type": "REVERSAL",
+            "amount": fmt_money(-money(orig["amount"])),
+            "mode": orig.get("mode", "REVERSAL"),
+            "timestamp": ts,
+            "original_record_id": orig_pid,
+            "reason": why,
+        }
+        payments.append(rev)
+        self.store.save(PAYMENTS_FILE, payments)
+
+        if orig["target_type"] == "BILL":
+            bills = self.store.load(BILLS_FILE)
+            self._sync_bill_status(bills, payments, orig["target_id"])
+            self.store.save(BILLS_FILE, bills)
+        return rev
