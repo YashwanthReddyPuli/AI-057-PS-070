@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
 import tempfile
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,8 @@ from app.exceptions import InvalidAmountError, StorageCorruptionError, Validatio
 
 TWO_PLACES = Decimal("0.01")
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+# Consistent internal timezone policy (India Standard Time, UTC+05:30; fixed offset avoids tzdata dependency).
+INTERNAL_TIMEZONE = timezone(timedelta(hours=5, minutes=30), name="IST")
 
 # Member 3's 6 JSON storage files (SDD Section 4)
 DEPOSITS_FILE = "deposits.json"
@@ -57,10 +60,15 @@ def fmt_money(value: Decimal) -> str:
     return f"{money(value, allow_negative=True):.2f}"
 
 
+def now_iso() -> str:
+    """Return current timestamp in INTERNAL_TIMEZONE formatted as ISO-8601 seconds."""
+    return datetime.now(INTERNAL_TIMEZONE).isoformat(timespec="seconds")
+
+
 def parse_date(value: str | date) -> date:
-    """Parse ISO YYYY-MM-DD date."""
+    """Parse ISO YYYY-MM-DD date; normalize aware datetimes to INTERNAL_TIMEZONE first."""
     if isinstance(value, datetime):
-        return value.date()
+        return parse_datetime(value).date()
     if isinstance(value, date):
         return value
     if not isinstance(value, str):
@@ -72,18 +80,54 @@ def parse_date(value: str | date) -> date:
 
 
 def parse_datetime(value: str | datetime) -> datetime:
-    """Parse ISO-8601 date or datetime into a naive local datetime for comparison."""
+    """Parse ISO-8601 date or datetime into a timezone-aware INTERNAL_TIMEZONE datetime.
+
+    Timezone-aware inputs are converted to INTERNAL_TIMEZONE rather than having their
+    offset discarded. Naive inputs (including legacy records) are interpreted as
+    INTERNAL_TIMEZONE.
+    """
     if isinstance(value, datetime):
         dt = value
     elif isinstance(value, str):
         s = value.strip()
+        if not s:
+            raise ValidationError(f"Invalid ISO datetime: {value!r}")
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
         try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(s)
         except ValueError as exc:
             raise ValidationError(f"Invalid ISO datetime: {value!r}") from exc
     else:
         raise ValidationError(f"Invalid ISO datetime: {value!r}")
-    return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=INTERNAL_TIMEZONE)
+    return dt.astimezone(INTERNAL_TIMEZONE)
+
+
+def format_datetime(value: str | datetime) -> str:
+    """Normalize a date/datetime to INTERNAL_TIMEZONE ISO-8601 string (seconds precision)."""
+    return parse_datetime(value).isoformat(timespec="seconds")
+
+
+def parse_event_date(value: str | date | datetime) -> date:
+    """Parse a date or ISO datetime into its calendar date in INTERNAL_TIMEZONE."""
+    if isinstance(value, datetime):
+        return parse_datetime(value).date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        raise ValidationError(f"Invalid date/datetime: {value!r}")
+    s = value.strip()
+    if "T" in s or "t" in s or " " in s:
+        return parse_datetime(s).date()
+    return parse_date(s)
+
+
+def month_end_date(month: str) -> date:
+    """Return the last calendar day of a YYYY-MM billing month."""
+    y, m = map(int, validate_month(month).split("-"))
+    return date(y, m, calendar.monthrange(y, m)[1])
 
 
 def validate_month(month: str) -> str:
@@ -113,6 +157,13 @@ def require_non_empty(value: str, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValidationError(f"{field_name} must be a non-empty string.")
     return value.strip()
+
+
+def require_bool(value: Any, field_name: str = "is_ac") -> bool:
+    """Strictly require an actual bool (True or False); reject strings and integers."""
+    if type(value) is not bool:
+        raise ValidationError(f"{field_name} must be a boolean (True or False), got {value!r}.")
+    return value
 
 
 class JsonStore:
@@ -145,16 +196,79 @@ class JsonStore:
 
     def save(self, filename: str, records: list[dict[str, Any]]) -> None:
         """Atomically persist records via temp file + os.replace."""
+        self.save_many({filename: records})
+
+    def save_many(self, updates: dict[str, list[dict[str, Any]]]) -> None:
+        """Persist multiple JSON files with staging and best-effort rollback on failure.
+
+        All payloads are serialized to fsync'd temp files before any target file is
+        replaced. If replacing any file fails, already-replaced files are restored
+        to their prior bytes (or removed if newly created). Note: this prevents
+        partial in-process failures, not hard OS/power-loss crashes across files.
+        """
+        if not updates:
+            return
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        path = self.path_for(filename)
-        fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(self.data_dir))
+        originals: dict[str, bytes | None] = {}
+        staged: dict[str, str] = {}
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(records, fh, indent=2, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, path)
+            for filename, records in updates.items():
+                path = self.path_for(filename)
+                if path.exists():
+                    originals[filename] = path.read_bytes()
+                else:
+                    originals[filename] = None
+                payload = json.dumps(records, indent=2, ensure_ascii=False)
+                fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=str(self.data_dir))
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                    raise
+                staged[filename] = tmp_path
+        except (OSError, TypeError, ValueError) as exc:
+            for tmp_path in staged.values():
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+            raise StorageCorruptionError(f"Failed staging atomic write for {list(updates)}: {exc}") from exc
+
+        replaced: list[str] = []
+        try:
+            for filename, tmp_path in staged.items():
+                os.replace(tmp_path, self.path_for(filename))
+                replaced.append(filename)
         except OSError as exc:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise StorageCorruptionError(f"Failed atomic write to {path}: {exc}") from exc
+            rollback_errors: list[str] = []
+            for filename in reversed(replaced):
+                target = self.path_for(filename)
+                orig_bytes = originals[filename]
+                try:
+                    if orig_bytes is None:
+                        if target.exists():
+                            target.unlink()
+                    else:
+                        fd, rb_tmp = tempfile.mkstemp(prefix=f".{filename}.rb.", suffix=".tmp", dir=str(self.data_dir))
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(orig_bytes)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(rb_tmp, target)
+                except OSError as rb_exc:
+                    rollback_errors.append(f"{filename}: {rb_exc}")
+            for filename in staged:
+                if filename not in replaced and os.path.exists(staged[filename]):
+                    try:
+                        os.unlink(staged[filename])
+                    except OSError:
+                        pass
+            detail = f"Failed atomic multi-file write ({list(updates)}): {exc}"
+            if rollback_errors:
+                detail += f"; rollback errors: {'; '.join(rollback_errors)}"
+            raise StorageCorruptionError(detail) from exc

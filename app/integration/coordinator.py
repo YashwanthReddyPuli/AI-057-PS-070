@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from app.dal.json_store import JsonStore
+from app.dal.json_store import JsonStore, require_bool
 from app.exceptions import ProviderUnavailableError
 from app.finance.billing import BillingService
 from app.finance.deposits import DepositService
@@ -50,6 +50,7 @@ class IntegrationCoordinator:
         *,
         base_rent: Any | None = None,
         is_ac: bool | None = None,
+        cycle_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a security deposit when Prajwal allots a room."""
         if base_rent is None or is_ac is None:
@@ -59,14 +60,26 @@ class IntegrationCoordinator:
                 )
             pricing = self.hostel_mess.get_room_pricing(room_id)
             base_rent = pricing.base_rent
-            is_ac = pricing.is_ac
-        return self.deposits.create_deposit(student_id, room_id, allotment_date, base_rent, bool(is_ac))
+            is_ac = require_bool(pricing.is_ac, "is_ac")
+        else:
+            is_ac = require_bool(is_ac, "is_ac")
+        return self.deposits.create_deposit(
+            student_id, room_id, allotment_date, base_rent, is_ac, cycle_id=cycle_id
+        )
 
     def pay_deposit(
-        self, student_id: str, amount: Any, paid_at: str | datetime, mode: str = "UNSPECIFIED"
+        self,
+        student_id: str,
+        amount: Any,
+        paid_at: str | datetime,
+        mode: str = "UNSPECIFIED",
+        *,
+        cycle_id: str | None = None,
     ) -> tuple[dict[str, Any], DepositExpiredEvent | None]:
         """Record deposit payment and notify Prajwal if expired past Day 7 23:59:59."""
-        rec, event = self.deposits.record_deposit_payment(student_id, amount, paid_at, mode=mode)
+        rec, event = self.deposits.record_deposit_payment(
+            student_id, amount, paid_at, mode=mode, cycle_id=cycle_id
+        )
         if event is not None and self.allotment_room is not None:
             self.allotment_room.on_deposit_expired(event)
         return rec, event
@@ -98,7 +111,9 @@ class IntegrationCoordinator:
                 raise ProviderUnavailableError("HostelMessProvider (Nevita) is not attached; supply rent explicitly.")
             pricing = self.hostel_mess.get_room_pricing(room_id)
             base_rent = pricing.base_rent
-            is_ac = pricing.is_ac
+            is_ac = require_bool(pricing.is_ac, "is_ac")
+        else:
+            is_ac = require_bool(is_ac, "is_ac")
         return calculate_monthly_rent(
             base_rent,
             is_ac,
@@ -138,7 +153,7 @@ class IntegrationCoordinator:
         reason: str,
         *,
         record_type: str = "CREDIT_NOTE",
-        created_at: str | None = None,
+        created_at: str | date | datetime | None = None,
     ) -> dict[str, Any]:
         adj = self.billing.create_adjustment(
             original_bill_id, amount, reason, record_type=record_type, created_at=created_at
@@ -194,7 +209,13 @@ class IntegrationCoordinator:
         damage_charges: Any = "0.00",
         *,
         forfeiture_order: str = OPTION_A_PRE_DUES,
+        cycle_id: str | None = None,
     ) -> dict[str, Any]:
         return self.settlements.settle_permanent_vacate(
-            student_id, vacate_date, notice_days, damage_charges, forfeiture_order=forfeiture_order
+            student_id,
+            vacate_date,
+            notice_days,
+            damage_charges,
+            forfeiture_order=forfeiture_order,
+            cycle_id=cycle_id,
         )

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -11,8 +11,10 @@ from app.dal.json_store import (
     PAYMENTS_FILE,
     JsonStore,
     fmt_money,
+    format_datetime,
     money,
     next_month_due_date,
+    now_iso,
     parse_date,
     parse_datetime,
     require_non_empty,
@@ -112,7 +114,7 @@ class BillingService:
         reason: str,
         *,
         record_type: str = "CREDIT_NOTE",
-        created_at: str | None = None,
+        created_at: str | date | datetime | None = None,
     ) -> dict[str, Any]:
         """Append a CREDIT_NOTE or ADJUSTMENT linked to original_bill_id (DEC-009)."""
         orig_id = require_non_empty(original_bill_id, "original_bill_id")
@@ -137,6 +139,17 @@ class BillingService:
                 f"{rtype} of {fmt_money(signed_amt)} would reduce bill {orig_id} total below 0.00."
             )
 
+        if created_at is None:
+            created_ts = now_iso()
+        elif isinstance(created_at, datetime):
+            created_ts = format_datetime(created_at)
+        elif isinstance(created_at, date):
+            created_ts = created_at.isoformat()
+        elif isinstance(created_at, str) and ("T" in created_at or "t" in created_at or " " in created_at.strip()):
+            created_ts = format_datetime(created_at)
+        else:
+            created_ts = parse_date(created_at).isoformat()
+
         seq = sum(1 for b in bills if b.get("original_bill_id") == orig_id) + 1
         adj = {
             "bill_id": f"{'CR' if rtype == 'CREDIT_NOTE' else 'ADJ'}-{orig_id}-{seq}",
@@ -155,7 +168,7 @@ class BillingService:
             "status": "APPLIED",
             "flags": [],
             "reason": why,
-            "created_at": parse_date(created_at).isoformat() if created_at else orig["due_date"],
+            "created_at": created_ts,
         }
         bills.append(adj)
         self._sync_bill_status(bills, self.store.load(PAYMENTS_FILE), orig_id)
@@ -214,7 +227,8 @@ class BillingService:
         """Record a full or partial bill payment (append-only, duplicate-checked)."""
         bid = require_non_empty(bill_id, "bill_id")
         paid_amt = money(amount, allow_zero=False)
-        ts = parse_datetime(paid_at).isoformat(timespec="seconds")
+        pay_dt = parse_datetime(paid_at)
+        ts = pay_dt.isoformat(timespec="seconds")
 
         bills = self.store.load(BILLS_FILE)
         orig = next((b for b in bills if b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL"), None)
@@ -238,7 +252,7 @@ class BillingService:
                 and p.get("record_type") == "PAYMENT"
                 and p["payment_id"] not in reversed_ids
                 and money(p["amount"]) == paid_amt
-                and p["timestamp"] == ts
+                and parse_datetime(p["timestamp"]) == pay_dt
             ):
                 raise DuplicatePaymentError(
                     f"Duplicate payment detected for {bid} ({fmt_money(paid_amt)} at {ts})."
@@ -263,9 +277,8 @@ class BillingService:
             "reason": "Monthly bill payment",
         }
         payments.append(rec)
-        self.store.save(PAYMENTS_FILE, payments)
         self._sync_bill_status(bills, payments, bid)
-        self.store.save(BILLS_FILE, bills)
+        self.store.save_many({PAYMENTS_FILE: payments, BILLS_FILE: bills})
         return rec
 
     def reverse_payment(
@@ -274,7 +287,7 @@ class BillingService:
         """Append a compensating REVERSAL record without modifying the original (DEC-008)."""
         orig_pid = require_non_empty(original_payment_id, "original_payment_id")
         why = require_non_empty(reason, "reason")
-        ts = parse_datetime(reversed_at).isoformat(timespec="seconds")
+        ts = format_datetime(reversed_at)
 
         payments = self.store.load(PAYMENTS_FILE)
         orig = next((p for p in payments if p["payment_id"] == orig_pid and p.get("record_type") == "PAYMENT"), None)
@@ -298,10 +311,10 @@ class BillingService:
             "reason": why,
         }
         payments.append(rev)
-        self.store.save(PAYMENTS_FILE, payments)
-
         if orig["target_type"] == "BILL":
             bills = self.store.load(BILLS_FILE)
             self._sync_bill_status(bills, payments, orig["target_id"])
-            self.store.save(BILLS_FILE, bills)
+            self.store.save_many({PAYMENTS_FILE: payments, BILLS_FILE: bills})
+        else:
+            self.store.save(PAYMENTS_FILE, payments)
         return rev

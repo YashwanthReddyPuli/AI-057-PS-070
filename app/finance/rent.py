@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from app.dal.json_store import money, parse_date, validate_month
+from app.dal.json_store import money, parse_date, require_bool, validate_month
 from app.exceptions import ValidationError
 
 AC_RENT_MULTIPLIER = Decimal("1.5")
@@ -18,8 +18,9 @@ TEMP_VACATE_MAX_DAYS = 90
 
 def effective_rent(base_rent: Any, is_ac: bool) -> Decimal:
     """Normal or AC monthly rent (FIN-BR-01): base_rent * 1.5 if AC."""
+    flag = require_bool(is_ac, "is_ac")
     base = money(base_rent)
-    return money(base * AC_RENT_MULTIPLIER) if is_ac else base
+    return money(base * AC_RENT_MULTIPLIER) if flag else base
 
 
 def prorate_joining(eff_rent: Any, join_date: str | date) -> Decimal:
@@ -79,9 +80,8 @@ def calculate_monthly_rent(
         return temp_vacate_rent(eff, temp_vacate_days)
 
     if new_base_rent is not None:
-        if not isinstance(new_is_ac, bool):
-            raise ValidationError("new_is_ac must be explicitly provided as a bool when new_base_rent is set.")
-        new_eff = effective_rent(new_base_rent, new_is_ac)
+        new_flag = require_bool(new_is_ac, "new_is_ac")
+        new_eff = effective_rent(new_base_rent, new_flag)
         eff = room_change_rent(eff, new_eff)
     elif new_is_ac is not None:
         raise ValidationError("new_is_ac cannot be provided without new_base_rent.")

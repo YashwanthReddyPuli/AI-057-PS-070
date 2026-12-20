@@ -2,31 +2,21 @@
 
 from __future__ import annotations
 
-import calendar
 from datetime import date
 from decimal import Decimal
-from typing import Any
 
 from app.dal.json_store import (
     BILLS_FILE,
     DEPOSITS_FILE,
     DUES_FILE,
-    PAYMENTS_FILE,
-    PENALTIES_FILE,
     SETTLEMENTS_FILE,
     JsonStore,
     money,
     parse_date,
-    parse_datetime,
     validate_month,
 )
-from app.finance.penalties import HOLD_DUES_THRESHOLD, has_consecutive_hold
+from app.finance.penalties import PenaltyAndDuesService
 from app.integration.contracts import AllotmentRoomProvider
-
-
-def _month_end_date(month: str) -> date:
-    y, m = map(int, validate_month(month).split("-"))
-    return date(y, m, calendar.monthrange(y, m)[1])
 
 
 def _render_table(headers: list[str], rows: list[list[str]]) -> str:
@@ -124,70 +114,16 @@ class ReportService:
 
     def _dues_rows_as_of(self, as_of_date: date, *, hold_only: bool) -> list[list[str]]:
         """Recompute unpaid bills, net penalties, and HOLD strictly from records <= as_of_date."""
-        bills = self.store.load(BILLS_FILE)
-        payments = self.store.load(PAYMENTS_FILE)
-        penalties = self.store.load(PENALTIES_FILE)
-        dues_records = self.store.load(DUES_FILE)
-        snaps_by_student = {r["student_id"]: r.get("monthly_snapshots", []) for r in dues_records}
-
-        totals: dict[str, Decimal] = {}
-        bill_student: dict[str, str] = {}
-        for b in bills:
-            rec_type = b.get("record_type", "BILL")
-            if rec_type == "BILL":
-                eff_date = parse_date(b["created_at"]) if b.get("created_at") else _month_end_date(b["month"])
-                if eff_date <= as_of_date:
-                    bid = b["bill_id"]
-                    bill_student[bid] = b["student_id"]
-                    totals[bid] = totals.get(bid, Decimal("0.00")) + money(b["total"], allow_negative=True)
-            else:
-                eff_date = parse_date(b["created_at"]) if b.get("created_at") else _month_end_date(b["month"])
-                oid = b["original_bill_id"]
-                if eff_date <= as_of_date and oid in bill_student:
-                    totals[oid] = totals.get(oid, Decimal("0.00")) + money(b["total"], allow_negative=True)
-
-        bill_paid: dict[str, Decimal] = {}
-        pen_paid: dict[str, Decimal] = {}
-        for p in payments:
-            if parse_datetime(p["timestamp"]).date() > as_of_date:
-                continue
-            amt = money(p["amount"], allow_negative=True)
-            if p["target_type"] == "BILL":
-                bill_paid[p["target_id"]] = bill_paid.get(p["target_id"], Decimal("0.00")) + amt
-            elif p["target_type"] == "PENALTY":
-                pen_paid[p["target_id"]] = pen_paid.get(p["target_id"], Decimal("0.00")) + amt
-
-        unpaid_bills: dict[str, Decimal] = {}
-        for bid, sid in bill_student.items():
-            bal = money(max(Decimal("0.00"), totals.get(bid, Decimal("0.00")) - bill_paid.get(bid, Decimal("0.00"))))
-            unpaid_bills[sid] = money(unpaid_bills.get(sid, Decimal("0.00")) + bal)
-
-        latest_pen: dict[str, dict[str, Any]] = {}
-        for p in penalties:
-            if parse_date(p["assessed_date"]) > as_of_date:
-                continue
-            bid = p["bill_id"]
-            if bid not in latest_pen or p["days_late"] >= latest_pen[bid]["days_late"]:
-                latest_pen[bid] = p
-
-        unpaid_pen: dict[str, Decimal] = {}
-        for bid, p in latest_pen.items():
-            sid = p["student_id"]
-            net = money(max(Decimal("0.00"), money(p["amount"]) - pen_paid.get(bid, Decimal("0.00"))))
-            unpaid_pen[sid] = money(unpaid_pen.get(sid, Decimal("0.00")) + net)
-
+        dues_by_student = PenaltyAndDuesService(self.store).compute_dues_as_of(as_of_date)
         rows: list[list[str]] = []
-        for sid in sorted(set(unpaid_bills) | set(unpaid_pen) | set(snaps_by_student)):
-            bill_due = unpaid_bills.get(sid, Decimal("0.00"))
-            pen_due = unpaid_pen.get(sid, Decimal("0.00"))
-            total_due = money(bill_due + pen_due)
-            snaps = [s for s in snaps_by_student.get(sid, []) if _month_end_date(s["month"]) <= as_of_date]
-            is_hold = total_due > HOLD_DUES_THRESHOLD and has_consecutive_hold(snaps)
+        for sid, rec in dues_by_student.items():
+            total_due = money(rec["current_dues"])
+            is_hold = rec["hold_status"] == "ACTIVE"
             if hold_only and not is_hold:
                 continue
             if not hold_only and total_due <= Decimal("0.00"):
                 continue
-            rows.append([sid, f"{bill_due:.2f}", f"{pen_due:.2f}", f"{total_due:.2f}", "ACTIVE" if is_hold else "NONE"])
+            rows.append([sid, rec["unpaid_bills"], rec["penalties"], rec["current_dues"], rec["hold_status"]])
         return rows
 
     def dues_report(self, *, as_of: str | None = None, hold_only: bool = False) -> str:
@@ -215,15 +151,15 @@ class ReportService:
         return _render_table(["Student", "Unpaid Bills", "Penalties", "Total Dues", "HOLD"], rows)
 
     def settlements_report(self, *, as_of: str | None = None, status: str | None = None) -> str:
-        """Permanent vacating settlements from settlements.json."""
-        if as_of:
-            parse_date(as_of)
+        """Permanent vacating settlements effective on or before as_of (when supplied)."""
+        as_of_dt = parse_date(as_of) if as_of is not None else None
         st_filter = status.strip().upper() if status else None
         records = self.store.load(SETTLEMENTS_FILE)
         filtered = [
             s
             for s in records
-            if (as_of is None or s["vacate_date"] == as_of) and (st_filter is None or s["status"] == st_filter)
+            if (as_of_dt is None or parse_date(s["vacate_date"]) <= as_of_dt)
+            and (st_filter is None or s["status"] == st_filter)
         ]
         if not filtered:
             return "No settlements found"

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -16,8 +16,10 @@ from app.dal.json_store import (
     fmt_money,
     money,
     month_diff,
+    month_end_date,
     parse_date,
     parse_datetime,
+    parse_event_date,
     require_non_empty,
     validate_month,
 )
@@ -60,15 +62,99 @@ def has_consecutive_hold(snapshots: list[dict[str, Any]]) -> bool:
     return money(prev["amount"]) > HOLD_DUES_THRESHOLD and money(curr["amount"]) > HOLD_DUES_THRESHOLD
 
 
+def calculate_bill_penalty_as_of(
+    bill: dict[str, Any],
+    adjustments: list[dict[str, Any]],
+    payments: list[dict[str, Any]],
+    as_of_date: str | date,
+) -> tuple[int, Decimal]:
+    """Reconstruct daily unpaid status on a bill using dated events up to as_of_date.
+
+    A calendar day d in (due_date, as_of_date] accrues a late day iff the bill still
+    had a positive effective balance entering day d (events effective <= d - 1).
+    Payments that were reversed on or before as_of_date are excluded because a
+    bounced/reversed payment did not validly settle the bill.
+    """
+    as_of = parse_date(as_of_date)
+    due = parse_date(bill["due_date"])
+    if as_of <= due:
+        return 0, Decimal("0.00")
+
+    bill_eff = parse_event_date(bill["created_at"]) if bill.get("created_at") else month_end_date(bill["month"])
+    if bill_eff > as_of:
+        return 0, Decimal("0.00")
+
+    bid = bill["bill_id"]
+    relevant_payments = [
+        p
+        for p in payments
+        if p.get("target_type") == "BILL"
+        and p.get("target_id") == bid
+        and parse_datetime(p["timestamp"]).date() <= as_of
+    ]
+    reversed_ids = {
+        p["original_record_id"]
+        for p in relevant_payments
+        if p.get("record_type") == "REVERSAL" and p.get("original_record_id")
+    }
+
+    deltas: list[tuple[date, Decimal]] = [(bill_eff, money(bill["total"], allow_negative=True))]
+    for adj in adjustments:
+        if adj.get("original_bill_id") != bid:
+            continue
+        adj_eff = parse_event_date(adj["created_at"]) if adj.get("created_at") else month_end_date(adj["month"])
+        if adj_eff <= as_of:
+            deltas.append((adj_eff, money(adj["total"], allow_negative=True)))
+
+    for p in relevant_payments:
+        if p.get("record_type") == "REVERSAL":
+            continue
+        if p.get("payment_id") in reversed_ids:
+            continue
+        deltas.append((parse_datetime(p["timestamp"]).date(), -money(p["amount"], allow_negative=True)))
+
+    deltas.sort(key=lambda item: item[0])
+    balance = Decimal("0.00")
+    idx = 0
+    days_late = 0
+    total_days = (as_of - due).days
+    for day_offset in range(1, total_days + 1):
+        entering_cutoff = due + timedelta(days=day_offset - 1)
+        while idx < len(deltas) and deltas[idx][0] <= entering_cutoff:
+            balance = money(balance + deltas[idx][1], allow_negative=True)
+            idx += 1
+        if balance > Decimal("0.00"):
+            days_late += 1
+
+    if days_late == 0:
+        return 0, Decimal("0.00")
+    return days_late, min(MAX_PENALTY_PER_BILL, money(PENALTY_PER_DAY * days_late))
+
+
+def _latest_penalties_map(penalties: list[dict[str, Any]], as_of: date | None = None) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for rec in penalties:
+        if as_of is not None and parse_date(rec["assessed_date"]) > as_of:
+            continue
+        bid = rec["bill_id"]
+        if bid not in latest or rec["days_late"] >= latest[bid]["days_late"]:
+            latest[bid] = rec
+    return latest
+
+
 class PenaltyAndDuesService:
     """Manages penalties.json and dues.json (current balances, snapshots, HOLD)."""
 
     def __init__(self, store: JsonStore) -> None:
         self.store = store
 
-    def _bill_balances_by_student(self) -> tuple[dict[str, Decimal], dict[str, dict[str, Any]]]:
-        bills = self.store.load(BILLS_FILE)
-        payments = self.store.load(PAYMENTS_FILE)
+    def _bill_balances_by_student(
+        self,
+        bills: list[dict[str, Any]] | None = None,
+        payments: list[dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Decimal], dict[str, dict[str, Any]]]:
+        bills = self.store.load(BILLS_FILE) if bills is None else bills
+        payments = self.store.load(PAYMENTS_FILE) if payments is None else payments
 
         totals: dict[str, Decimal] = {}
         bill_map: dict[str, dict[str, Any]] = {}
@@ -96,33 +182,96 @@ class PenaltyAndDuesService:
             unpaid_by_student[sid] = money(unpaid_by_student.get(sid, Decimal("0.00")) + bal)
         return unpaid_by_student, bill_balances
 
-    def _latest_penalties_by_bill(self) -> dict[str, dict[str, Any]]:
-        latest: dict[str, dict[str, Any]] = {}
-        for rec in self.store.load(PENALTIES_FILE):
-            bid = rec["bill_id"]
-            if bid not in latest or rec["days_late"] >= latest[bid]["days_late"]:
-                latest[bid] = rec
-        return latest
+    def _latest_penalties_by_bill(
+        self,
+        penalties: list[dict[str, Any]] | None = None,
+        as_of: date | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        records = self.store.load(PENALTIES_FILE) if penalties is None else penalties
+        return _latest_penalties_map(records, as_of=as_of)
+
+    def _compute_dues_records(
+        self,
+        *,
+        bills: list[dict[str, Any]],
+        payments: list[dict[str, Any]],
+        penalties: list[dict[str, Any]],
+        existing_dues: list[dict[str, Any]],
+        snapshot_month: str | None = None,
+    ) -> list[dict[str, Any]]:
+        unpaid_bills, _ = self._bill_balances_by_student(bills=bills, payments=payments)
+        latest_penalties = self._latest_penalties_by_bill(penalties=penalties)
+        penalty_paid = self._net_penalty_payments_by_bill(payments=payments)
+
+        penalty_by_student: dict[str, Decimal] = {}
+        for bid, pen in latest_penalties.items():
+            sid = pen["student_id"]
+            unpaid_pen = money(max(Decimal("0.00"), money(pen["amount"]) - penalty_paid.get(bid, Decimal("0.00"))))
+            penalty_by_student[sid] = money(penalty_by_student.get(sid, Decimal("0.00")) + unpaid_pen)
+
+        by_student = {r["student_id"]: r for r in existing_dues}
+        all_students = sorted(set(by_student) | set(unpaid_bills) | set(penalty_by_student))
+
+        updated: list[dict[str, Any]] = []
+        for sid in all_students:
+            bill_due = unpaid_bills.get(sid, Decimal("0.00"))
+            pen_due = penalty_by_student.get(sid, Decimal("0.00"))
+            total_due = money(bill_due + pen_due)
+            existing = by_student.get(sid, {"student_id": sid, "monthly_snapshots": []})
+            snapshots = list(existing.get("monthly_snapshots", []))
+
+            if snapshot_month is not None:
+                snapshots = [s for s in snapshots if s["month"] != snapshot_month]
+                snapshots.append({"month": snapshot_month, "amount": fmt_money(total_due)})
+                snapshots.sort(key=lambda s: s["month"])
+
+            # Clear HOLD once current_dues drops to <= Rs 5,000 (SDD Section 3.2).
+            hold_active = total_due > HOLD_DUES_THRESHOLD and has_consecutive_hold(snapshots)
+            updated.append({
+                "student_id": sid,
+                "unpaid_bills": fmt_money(bill_due),
+                "penalties": fmt_money(pen_due),
+                "current_dues": fmt_money(total_due),
+                "monthly_snapshots": snapshots,
+                "hold_status": "ACTIVE" if hold_active else "NONE",
+            })
+        return updated
 
     def apply_penalties(self, as_of_date: str | date) -> list[dict[str, Any]]:
-        """Assess per-bill penalties for unpaid/partial bills past their due date."""
+        """Assess per-bill penalties using dated financial events up to as_of_date.
+
+        Bills paid late (after due_date, even if balance is now 0.00) still receive
+        penalties for the days they remained unpaid. Repeated assessment on the exact
+        same (bill_id, assessed_date) raises DuplicatePenaltyError; later assessments
+        with unchanged or already-capped penalty amounts are skipped idempotently.
+        """
         as_of = parse_date(as_of_date)
         as_of_str = as_of.isoformat()
-        _, bill_balances = self._bill_balances_by_student()
-
+        bills = self.store.load(BILLS_FILE)
+        payments = self.store.load(PAYMENTS_FILE)
         penalties = self.store.load(PENALTIES_FILE)
+        existing_dues = self.store.load(DUES_FILE)
+
+        orig_bills = [b for b in bills if b.get("record_type", "BILL") == "BILL"]
+        adjustments = [b for b in bills if b.get("record_type", "BILL") != "BILL"]
         existing_keys = {(p["bill_id"], p["assessed_date"]) for p in penalties}
+        latest_as_of = _latest_penalties_map(penalties, as_of=as_of)
         created: list[dict[str, Any]] = []
 
-        for bid, info in bill_balances.items():
-            if info["balance"] <= Decimal("0.00"):
-                continue
-            bill = info["bill"]
-            days_late, amt = calculate_penalty_amount(bill["due_date"], as_of)
-            if days_late == 0:
+        for bill in orig_bills:
+            bid = bill["bill_id"]
+            days_late, amt = calculate_bill_penalty_as_of(bill, adjustments, payments, as_of)
+            if days_late == 0 or amt <= Decimal("0.00"):
                 continue
             if (bid, as_of_str) in existing_keys:
                 raise DuplicatePenaltyError(f"Penalty already assessed for {bid} on {as_of_str}.")
+            prev = latest_as_of.get(bid)
+            if prev is not None:
+                prev_amt = money(prev["amount"])
+                if amt <= prev_amt and days_late <= prev["days_late"]:
+                    continue
+                if amt == prev_amt:
+                    continue
             rec = {
                 "penalty_id": f"PEN-{bid}-{as_of_str}",
                 "bill_id": bid,
@@ -134,17 +283,28 @@ class PenaltyAndDuesService:
             penalties.append(rec)
             created.append(rec)
 
+        updated_dues = self._compute_dues_records(
+            bills=bills,
+            payments=payments,
+            penalties=penalties,
+            existing_dues=existing_dues,
+        )
         if created:
-            self.store.save(PENALTIES_FILE, penalties)
-        self.recompute_dues()
+            self.store.save_many({PENALTIES_FILE: penalties, DUES_FILE: updated_dues})
+        else:
+            self.store.save(DUES_FILE, updated_dues)
         return created
 
-    def _net_penalty_payments_by_bill(self) -> dict[str, Decimal]:
+    def _net_penalty_payments_by_bill(self, payments: list[dict[str, Any]] | None = None) -> dict[str, Decimal]:
+        records = self.store.load(PAYMENTS_FILE) if payments is None else payments
         net_paid: dict[str, Decimal] = {}
-        for p in self.store.load(PAYMENTS_FILE):
+        for p in records:
             if p["target_type"] == "PENALTY":
                 bid = p["target_id"]
-                net_paid[bid] = money(net_paid.get(bid, Decimal("0.00")) + money(p["amount"], allow_negative=True), allow_negative=True)
+                net_paid[bid] = money(
+                    net_paid.get(bid, Decimal("0.00")) + money(p["amount"], allow_negative=True),
+                    allow_negative=True,
+                )
         return net_paid
 
     def get_penalty_balance(self, bill_id: str) -> Decimal:
@@ -168,7 +328,8 @@ class PenaltyAndDuesService:
         """Record a full or partial penalty payment (append-only, duplicate-checked)."""
         bid = require_non_empty(bill_id, "bill_id")
         paid_amt = money(amount, allow_zero=False)
-        ts = parse_datetime(paid_at).isoformat(timespec="seconds")
+        pay_dt = parse_datetime(paid_at)
+        ts = pay_dt.isoformat(timespec="seconds")
 
         latest = self._latest_penalties_by_bill().get(bid)
         if latest is None:
@@ -191,7 +352,7 @@ class PenaltyAndDuesService:
                 and p.get("record_type") == "PAYMENT"
                 and p["payment_id"] not in reversed_ids
                 and money(p["amount"]) == paid_amt
-                and p["timestamp"] == ts
+                and parse_datetime(p["timestamp"]) == pay_dt
             ):
                 raise DuplicatePaymentError(
                     f"Duplicate penalty payment detected for {bid} ({fmt_money(paid_amt)} at {ts})."
@@ -220,53 +381,109 @@ class PenaltyAndDuesService:
             "reason": "Late payment penalty payment",
         }
         payments.append(rec)
-        self.store.save(PAYMENTS_FILE, payments)
-        self.recompute_dues()
+        bills = self.store.load(BILLS_FILE)
+        penalties = self.store.load(PENALTIES_FILE)
+        existing_dues = self.store.load(DUES_FILE)
+        updated_dues = self._compute_dues_records(
+            bills=bills,
+            payments=payments,
+            penalties=penalties,
+            existing_dues=existing_dues,
+        )
+        self.store.save_many({PAYMENTS_FILE: payments, DUES_FILE: updated_dues})
         return rec
 
     def recompute_dues(self, snapshot_month: str | None = None) -> list[dict[str, Any]]:
         """Recompute current_dues (unpaid bills + unpaid penalties) and HOLD status."""
         snap_month = validate_month(snapshot_month) if snapshot_month else None
-        unpaid_bills, _ = self._bill_balances_by_student()
-        latest_penalties = self._latest_penalties_by_bill()
-        penalty_paid = self._net_penalty_payments_by_bill()
+        updated = self._compute_dues_records(
+            bills=self.store.load(BILLS_FILE),
+            payments=self.store.load(PAYMENTS_FILE),
+            penalties=self.store.load(PENALTIES_FILE),
+            existing_dues=self.store.load(DUES_FILE),
+            snapshot_month=snap_month,
+        )
+        self.store.save(DUES_FILE, updated)
+        return updated
 
-        penalty_by_student: dict[str, Decimal] = {}
-        for bid, pen in latest_penalties.items():
-            sid = pen["student_id"]
-            unpaid_pen = money(max(Decimal("0.00"), money(pen["amount"]) - penalty_paid.get(bid, Decimal("0.00"))))
-            penalty_by_student[sid] = money(penalty_by_student.get(sid, Decimal("0.00")) + unpaid_pen)
-
+    def compute_dues_as_of(self, as_of_date: str | date) -> dict[str, dict[str, Any]]:
+        """Reconstruct unpaid bills, net penalties, total dues, and HOLD strictly <= as_of_date."""
+        as_of = parse_date(as_of_date)
+        bills = self.store.load(BILLS_FILE)
+        payments = self.store.load(PAYMENTS_FILE)
+        penalties = self.store.load(PENALTIES_FILE)
         dues_records = self.store.load(DUES_FILE)
-        by_student = {r["student_id"]: r for r in dues_records}
-        all_students = sorted(set(by_student) | set(unpaid_bills) | set(penalty_by_student))
+        snaps_by_student = {r["student_id"]: r.get("monthly_snapshots", []) for r in dues_records}
 
-        updated: list[dict[str, Any]] = []
-        for sid in all_students:
+        totals: dict[str, Decimal] = {}
+        bill_student: dict[str, str] = {}
+        for b in bills:
+            rec_type = b.get("record_type", "BILL")
+            eff_date = parse_event_date(b["created_at"]) if b.get("created_at") else month_end_date(b["month"])
+            if rec_type == "BILL":
+                if eff_date <= as_of:
+                    bid = b["bill_id"]
+                    bill_student[bid] = b["student_id"]
+                    totals[bid] = totals.get(bid, Decimal("0.00")) + money(b["total"], allow_negative=True)
+            else:
+                oid = b["original_bill_id"]
+                if eff_date <= as_of and oid in bill_student:
+                    totals[oid] = totals.get(oid, Decimal("0.00")) + money(b["total"], allow_negative=True)
+
+        bill_paid: dict[str, Decimal] = {}
+        pen_paid: dict[str, Decimal] = {}
+        for p in payments:
+            if parse_datetime(p["timestamp"]).date() > as_of:
+                continue
+            amt = money(p["amount"], allow_negative=True)
+            if p["target_type"] == "BILL":
+                bill_paid[p["target_id"]] = bill_paid.get(p["target_id"], Decimal("0.00")) + amt
+            elif p["target_type"] == "PENALTY":
+                pen_paid[p["target_id"]] = pen_paid.get(p["target_id"], Decimal("0.00")) + amt
+
+        unpaid_bills: dict[str, Decimal] = {}
+        for bid, sid in bill_student.items():
+            bal = money(max(Decimal("0.00"), totals.get(bid, Decimal("0.00")) - bill_paid.get(bid, Decimal("0.00"))))
+            unpaid_bills[sid] = money(unpaid_bills.get(sid, Decimal("0.00")) + bal)
+
+        latest_pen = _latest_penalties_map(penalties, as_of=as_of)
+        unpaid_pen: dict[str, Decimal] = {}
+        for bid, p in latest_pen.items():
+            sid = p["student_id"]
+            net = money(max(Decimal("0.00"), money(p["amount"]) - pen_paid.get(bid, Decimal("0.00"))))
+            unpaid_pen[sid] = money(unpaid_pen.get(sid, Decimal("0.00")) + net)
+
+        result: dict[str, dict[str, Any]] = {}
+        for sid in sorted(set(unpaid_bills) | set(unpaid_pen) | set(snaps_by_student)):
             bill_due = unpaid_bills.get(sid, Decimal("0.00"))
-            pen_due = penalty_by_student.get(sid, Decimal("0.00"))
+            pen_due = unpaid_pen.get(sid, Decimal("0.00"))
             total_due = money(bill_due + pen_due)
-            existing = by_student.get(sid, {"student_id": sid, "monthly_snapshots": []})
-            snapshots = list(existing.get("monthly_snapshots", []))
-
-            if snap_month is not None:
-                snapshots = [s for s in snapshots if s["month"] != snap_month]
-                snapshots.append({"month": snap_month, "amount": fmt_money(total_due)})
-                snapshots.sort(key=lambda s: s["month"])
-
-            # Clear HOLD once current_dues drops to <= Rs 5,000 (SDD Section 3.2).
-            hold_active = total_due > HOLD_DUES_THRESHOLD and has_consecutive_hold(snapshots)
-            updated.append({
+            snaps = [s for s in snaps_by_student.get(sid, []) if month_end_date(s["month"]) <= as_of]
+            is_hold = total_due > HOLD_DUES_THRESHOLD and has_consecutive_hold(snaps)
+            result[sid] = {
                 "student_id": sid,
                 "unpaid_bills": fmt_money(bill_due),
                 "penalties": fmt_money(pen_due),
                 "current_dues": fmt_money(total_due),
-                "monthly_snapshots": snapshots,
-                "hold_status": "ACTIVE" if hold_active else "NONE",
-            })
+                "monthly_snapshots": snaps,
+                "hold_status": "ACTIVE" if is_hold else "NONE",
+            }
+        return result
 
-        self.store.save(DUES_FILE, updated)
-        return updated
+    def get_student_dues_as_of(self, student_id: str, as_of_date: str | date) -> dict[str, Any]:
+        sid = require_non_empty(student_id, "student_id")
+        all_dues = self.compute_dues_as_of(as_of_date)
+        return all_dues.get(
+            sid,
+            {
+                "student_id": sid,
+                "unpaid_bills": "0.00",
+                "penalties": "0.00",
+                "current_dues": "0.00",
+                "monthly_snapshots": [],
+                "hold_status": "NONE",
+            },
+        )
 
     def record_month_snapshot(self, month: str) -> list[dict[str, Any]]:
         """Close a billing month by recording dues snapshots and evaluating HOLD."""

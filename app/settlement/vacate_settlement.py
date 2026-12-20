@@ -6,9 +6,18 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from app.dal.json_store import SETTLEMENTS_FILE, JsonStore, fmt_money, money, parse_date, require_non_empty
-from app.exceptions import AlreadySettledError, ValidationError
-from app.finance.deposits import DepositService
+from app.dal.json_store import (
+    DEPOSITS_FILE,
+    SETTLEMENTS_FILE,
+    JsonStore,
+    fmt_money,
+    money,
+    parse_date,
+    parse_datetime,
+    require_non_empty,
+)
+from app.exceptions import AlreadySettledError, RecordNotFoundError, ValidationError
+from app.finance.deposits import DepositService, deposit_cycle_id, is_deposit_settled
 from app.finance.penalties import PenaltyAndDuesService
 
 NOTICE_DAYS_REQUIRED = 7
@@ -40,6 +49,7 @@ class SettlementService:
         damage_charges: Any = "0.00",
         *,
         forfeiture_order: str = OPTION_A_PRE_DUES,
+        cycle_id: str | None = None,
     ) -> dict[str, Any]:
         sid = require_non_empty(student_id, "student_id")
         vdate = parse_date(vacate_date)
@@ -48,13 +58,45 @@ class SettlementService:
         order = forfeiture_order.strip().upper()
         if order not in VALID_ORDERS:
             raise ValidationError(f"forfeiture_order must be one of {VALID_ORDERS}, got {forfeiture_order!r}.")
+        requested_cycle = require_non_empty(cycle_id, "cycle_id") if cycle_id is not None else None
 
         settlements = self.store.load(SETTLEMENTS_FILE)
-        if any(s["student_id"] == sid for s in settlements):
-            raise AlreadySettledError(f"Settlement already completed for student {sid}.")
+        deposits = self.store.load(DEPOSITS_FILE)
 
-        deposit = self.deposit_service.get_paid_deposit_total(sid)
-        dues = money(self.dues_service.get_student_dues(sid)["current_dues"])
+        active_deposit: dict[str, Any] | None = None
+        if requested_cycle is not None:
+            matched_dep = next(
+                (
+                    d
+                    for d in reversed(deposits)
+                    if d["student_id"] == sid and (deposit_cycle_id(d) == requested_cycle or d["deposit_id"] == requested_cycle)
+                ),
+                None,
+            )
+            if matched_dep is None:
+                raise RecordNotFoundError(f"No deposit found for student {sid} in cycle {requested_cycle}.")
+            if is_deposit_settled(matched_dep, settlements):
+                raise AlreadySettledError(f"Settlement already completed for student {sid} cycle {requested_cycle}.")
+            active_deposit = matched_dep
+        else:
+            unsettled_paid = [
+                d for d in deposits if d["student_id"] == sid and d["status"] == "PAID" and not is_deposit_settled(d, settlements)
+            ]
+            if unsettled_paid:
+                active_deposit = unsettled_paid[-1]
+            elif any(s["student_id"] == sid for s in settlements):
+                raise AlreadySettledError(f"Settlement already completed for student {sid}.")
+
+        if active_deposit is not None and active_deposit["status"] == "PAID":
+            paid_at = active_deposit.get("paid_at")
+            if paid_at is None or parse_datetime(paid_at).date() <= vdate:
+                deposit = money(active_deposit["amount"])
+            else:
+                deposit = Decimal("0.00")
+        else:
+            deposit = Decimal("0.00")
+
+        dues = money(self.dues_service.get_student_dues_as_of(sid, vdate)["current_dues"])
         damages = money(damage_charges)
 
         # Provisional order parameterized per DEC-013 until team confirms Option A vs Option B.
@@ -73,9 +115,19 @@ class SettlementService:
         status = "REFUNDABLE" if refund >= Decimal("0.00") else "RECOVERABLE"
         recoverable = money(abs(refund)) if refund < Decimal("0.00") else Decimal("0.00")
 
+        base_set_id = f"SET-{vdate.isoformat()}-{sid}"
+        existing_ids = {s["settlement_id"] for s in settlements}
+        if base_set_id in existing_ids:
+            seq = sum(1 for s in settlements if s["student_id"] == sid) + 1
+            settlement_id = f"{base_set_id}-{seq}"
+        else:
+            settlement_id = base_set_id
+
         record = {
-            "settlement_id": f"SET-{vdate.isoformat()}-{sid}",
+            "settlement_id": settlement_id,
             "student_id": sid,
+            "deposit_id": active_deposit["deposit_id"] if active_deposit is not None else None,
+            "cycle_id": deposit_cycle_id(active_deposit) if active_deposit is not None else None,
             "vacate_date": vdate.isoformat(),
             "notice_days": notice_days,
             "forfeiture_order": order,
@@ -88,5 +140,15 @@ class SettlementService:
             "status": status,
         }
         settlements.append(record)
-        self.store.save(SETTLEMENTS_FILE, settlements)
+
+        updates: dict[str, list[dict[str, Any]]] = {SETTLEMENTS_FILE: settlements}
+        if active_deposit is not None and active_deposit["status"] == "PAID":
+            paid_at = active_deposit.get("paid_at")
+            if paid_at is None or parse_datetime(paid_at).date() <= vdate:
+                active_deposit["status"] = "SETTLED"
+                active_deposit["settled_at"] = vdate.isoformat()
+                active_deposit["settlement_id"] = settlement_id
+                updates[DEPOSITS_FILE] = deposits
+
+        self.store.save_many(updates)
         return record

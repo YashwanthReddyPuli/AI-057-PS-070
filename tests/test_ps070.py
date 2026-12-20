@@ -7,14 +7,26 @@ malformed JSON, provider integration, and CLI batch command-file execution.
 from __future__ import annotations
 
 import io
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
+from unittest import mock
 
 from app.cli.main import main as cli_main
-from app.dal.json_store import BILLS_FILE, DEPOSITS_FILE, JsonStore, money
+from app.dal.json_store import (
+    BILLS_FILE,
+    DEPOSITS_FILE,
+    INTERNAL_TIMEZONE,
+    PAYMENTS_FILE,
+    PENALTIES_FILE,
+    SETTLEMENTS_FILE,
+    JsonStore,
+    money,
+    parse_datetime,
+)
 from app.exceptions import (
     AlreadySettledError,
     DuplicateBillError,
@@ -465,6 +477,417 @@ class TestPS070Member3(unittest.TestCase):
         info = self.coord.dues.get_student_dues("SC")
         self.assertEqual(info["current_dues"], "5000.00")
         self.assertEqual(info["hold_status"], "NONE")
+
+    # --- Part A: Late penalty assessment with dated events ---
+
+    def test_part_a_full_payment_after_due_date_still_penalized(self) -> None:
+        bill = self.coord.generate_bill(
+            "SLATE", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        # Due 2026-09-10; paid in full on 2026-09-15 (5 days late); assessed on 2026-09-16.
+        self.coord.pay_bill(bill["bill_id"], "3000.00", "2026-09-15T10:00:00")
+        self.assertEqual(self.coord.billing.get_bill_balance(bill["bill_id"]), Decimal("0.00"))
+
+        pen = self.coord.apply_penalties("2026-09-16")
+        self.assertEqual(len(pen), 1)
+        self.assertEqual(pen[0]["days_late"], 5)
+        self.assertEqual(pen[0]["amount"], "50.00")
+
+        dues = self.coord.dues.get_student_dues("SLATE")
+        self.assertEqual(dues["unpaid_bills"], "0.00")
+        self.assertEqual(dues["penalties"], "50.00")
+        self.assertEqual(dues["current_dues"], "50.00")
+
+        # Same-date re-assessment raises DuplicatePenaltyError; later date is idempotent (no new record).
+        with self.assertRaises(DuplicatePenaltyError):
+            self.coord.apply_penalties("2026-09-16")
+        self.assertEqual(self.coord.apply_penalties("2026-09-20"), [])
+        self.assertEqual(len(self.coord.store.load(PENALTIES_FILE)), 1)
+
+    def test_part_a_on_time_partial_reversal_and_cap(self) -> None:
+        # Payment on exact due date -> no penalty
+        b_ontime = self.coord.generate_bill(
+            "SON", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.pay_bill(b_ontime["bill_id"], "2000.00", "2026-09-10T23:59:59+05:30")
+
+        # Partial payment before due date, final payment 1 day late -> 1 day = Rs 10
+        b_part = self.coord.generate_bill(
+            "SPART", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.pay_bill(b_part["bill_id"], "1500.00", "2026-09-08T10:00:00")
+        self.coord.pay_bill(b_part["bill_id"], "500.00", "2026-09-11T09:00:00")
+
+        # Paid on time, then reversed -> counts from due date (6 days on Sept 16)
+        b_rev = self.coord.generate_bill(
+            "SREV", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        p_rev = self.coord.pay_bill(b_rev["bill_id"], "2000.00", "2026-09-10T10:00:00")
+        self.coord.reverse_payment(p_rev["payment_id"], "Bounced", "2026-09-12T10:00:00")
+
+        # Paid 40 days late -> capped at Rs 300.00
+        b_cap = self.coord.generate_bill(
+            "SCAP", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.pay_bill(b_cap["bill_id"], "2000.00", "2026-10-20T10:00:00")
+
+        created = {p["bill_id"]: p for p in self.coord.apply_penalties("2026-09-16")}
+        self.assertNotIn(b_ontime["bill_id"], created)
+        self.assertEqual(created[b_part["bill_id"]]["amount"], "10.00")
+        self.assertEqual(created[b_rev["bill_id"]]["days_late"], 6)
+        self.assertEqual(created[b_rev["bill_id"]]["amount"], "60.00")
+        self.assertEqual(created[b_cap["bill_id"]]["amount"], "60.00")
+
+        # Assess on Oct 25 -> cap hits Rs 300.00; repeat on Oct 30 is idempotent
+        created2 = {p["bill_id"]: p for p in self.coord.apply_penalties("2026-10-25")}
+        self.assertEqual(created2[b_cap["bill_id"]]["amount"], "300.00")
+        self.assertNotIn(b_part["bill_id"], created2)
+        self.assertEqual(created2[b_rev["bill_id"]]["amount"], "300.00")
+        self.assertEqual(self.coord.apply_penalties("2026-10-30"), [])
+
+    def test_part_a_reversed_after_first_assessment_reassesses_higher(self) -> None:
+        bill = self.coord.generate_bill(
+            "SREV2", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        pay = self.coord.pay_bill(bill["bill_id"], "3000.00", "2026-09-15T10:00:00")
+        p1 = self.coord.apply_penalties("2026-09-16")
+        self.assertEqual(p1[0]["amount"], "50.00")
+
+        self.coord.reverse_payment(pay["payment_id"], "Chargeback", "2026-09-17T10:00:00")
+        p2 = self.coord.apply_penalties("2026-09-18")
+        self.assertEqual(p2[0]["days_late"], 8)
+        self.assertEqual(p2[0]["amount"], "80.00")
+        self.assertEqual(self.coord.dues.get_student_dues("SREV2")["penalties"], "80.00")
+
+    # --- Part B: Historical vacating settlement ---
+
+    def test_part_b_settlement_excludes_all_future_events(self) -> None:
+        self.coord.on_allotment("SVAC", "R1", "2026-08-01", base_rent="5000", is_ac=False)
+        self.coord.pay_deposit("SVAC", "10000.00", "2026-08-02T10:00:00")
+
+        b_aug = self.coord.generate_bill(
+            "SVAC", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        p_pre = self.coord.pay_bill(b_aug["bill_id"], "1000.00", "2026-09-05T10:00:00")
+        self.coord.apply_penalties("2026-09-11")  # Rs 10.00 on Sept 11 (<= vacate_date 2026-09-12)
+
+        # Future events ALL after vacate_date 2026-09-12:
+        self.coord.generate_bill(
+            "SVAC", "2026-09", "4000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.pay_bill(b_aug["bill_id"], "1500.00", "2026-09-15T10:00:00")
+        self.coord.apply_penalties("2026-09-25")
+        self.coord.reverse_payment(p_pre["payment_id"], "Late bounce", "2026-09-20T10:00:00")
+        self.coord.adjust_bill(
+            b_aug["bill_id"], "500.00", "Future damage fee", record_type="ADJUSTMENT", created_at="2026-09-18"
+        )
+
+        # Expected as of 2026-09-12: bill 3000 - 1000 = 2000.00, penalty = 10.00 => dues = 2010.00.
+        # Deposit 10000 - 2010 - 0 damages (notice 7 days => 0 forfeiture) => refund = 7990.00.
+        settled = self.coord.on_permanent_vacate("SVAC", "2026-09-12", notice_days=7)
+        self.assertEqual(settled["deposit"], "10000.00")
+        self.assertEqual(settled["dues"], "2010.00")
+        self.assertEqual(settled["refund"], "7990.00")
+        self.assertEqual(settled["status"], "REFUNDABLE")
+
+    # --- Part C: Re-allotment after vacating & cycle isolation ---
+
+    def test_part_c_reallotment_cycles_and_legacy_compatibility(self) -> None:
+        # Cycle 1
+        d1 = self.coord.on_allotment("SRE", "R101", "2026-08-01", base_rent="4000", is_ac=False)
+        with self.assertRaises(DuplicateDepositError):
+            self.coord.on_allotment("SRE", "R102", "2026-08-02", base_rent="4000", is_ac=False)
+        self.coord.pay_deposit("SRE", "8000.00", "2026-08-02T10:00:00")
+        with self.assertRaises(DuplicateDepositError):
+            self.coord.on_allotment("SRE", "R102", "2026-08-05", base_rent="4000", is_ac=False)
+
+        s1 = self.coord.on_permanent_vacate("SRE", "2026-09-10", notice_days=7)
+        self.assertEqual(s1["deposit"], "8000.00")
+        self.assertEqual(s1["cycle_id"], d1["cycle_id"])
+        with self.assertRaises(AlreadySettledError):
+            self.coord.on_permanent_vacate("SRE", "2026-09-10", notice_days=7)
+        with self.assertRaises(AlreadySettledError):
+            self.coord.on_permanent_vacate("SRE", "2026-09-11", notice_days=7, cycle_id=d1["cycle_id"])
+
+        # Cycle 2 (re-allotment after permanent settlement)
+        d2 = self.coord.on_allotment("SRE", "R202", "2026-10-01", base_rent="5000", is_ac=False)
+        self.assertNotEqual(d2["deposit_id"], d1["deposit_id"])
+        self.assertNotEqual(d2["cycle_id"], d1["cycle_id"])
+        self.coord.pay_deposit("SRE", "10000.00", "2026-10-02T10:00:00")
+        self.assertEqual(self.coord.deposits.get_paid_deposit_total("SRE"), Decimal("10000.00"))
+
+        s2 = self.coord.on_permanent_vacate("SRE", "2026-11-10", notice_days=7)
+        self.assertEqual(s2["deposit"], "10000.00")
+        self.assertEqual(s2["cycle_id"], d2["cycle_id"])
+        self.assertNotEqual(s2["settlement_id"], s1["settlement_id"])
+
+        # Both historical deposit & settlement records are preserved
+        deposits = [d for d in self.coord.store.load(DEPOSITS_FILE) if d["student_id"] == "SRE"]
+        settlements = [s for s in self.coord.store.load(SETTLEMENTS_FILE) if s["student_id"] == "SRE"]
+        self.assertEqual(len(deposits), 2)
+        self.assertEqual(deposits[0]["status"], "SETTLED")
+        self.assertEqual(deposits[1]["status"], "SETTLED")
+        self.assertEqual(len(settlements), 2)
+
+        # Duplicate settlement in cycle 2 rejected
+        with self.assertRaises(AlreadySettledError):
+            self.coord.on_permanent_vacate("SRE", "2026-11-10", notice_days=7)
+
+        # Legacy records without cycle_id / deposit_id remain compatible
+        self.coord.store.save(
+            DEPOSITS_FILE,
+            self.coord.store.load(DEPOSITS_FILE)
+            + [{
+                "deposit_id": "DEP-LEGACY-1",
+                "student_id": "SLEG",
+                "room_id": "R1",
+                "allotment_date": "2026-06-01",
+                "is_ac": False,
+                "room_deposit": "6000.00",
+                "ac_deposit": "0.00",
+                "amount": "6000.00",
+                "deadline": "2026-06-08T23:59:59",
+                "paid_at": "2026-06-02T10:00:00",
+                "status": "PAID",
+            }],
+        )
+        self.coord.store.save(
+            SETTLEMENTS_FILE,
+            self.coord.store.load(SETTLEMENTS_FILE)
+            + [{
+                "settlement_id": "SET-LEGACY-1",
+                "student_id": "SLEG",
+                "vacate_date": "2026-07-10",
+                "notice_days": 7,
+                "forfeiture_order": OPTION_A_PRE_DUES,
+                "deposit": "6000.00",
+                "forfeiture": "0.00",
+                "dues": "0.00",
+                "damages": "0.00",
+                "refund": "6000.00",
+                "recoverable_balance": "0.00",
+                "status": "REFUNDABLE",
+            }],
+        )
+        self.assertEqual(self.coord.deposits.get_paid_deposit_total("SLEG"), Decimal("0.00"))
+        with self.assertRaises(AlreadySettledError):
+            self.coord.on_permanent_vacate("SLEG", "2026-07-11", notice_days=7)
+        d_leg2 = self.coord.on_allotment("SLEG", "R9", "2026-08-01", base_rent="4000", is_ac=False)
+        self.assertEqual(d_leg2["status"], "PENDING")
+
+    # --- Part D: Historical adjustment timestamps ---
+
+    def test_part_d_adjustment_created_at_and_historical_reports(self) -> None:
+        bill = self.coord.generate_bill(
+            "SADJ", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        # Adjustment without explicit created_at must NOT inherit orig["due_date"] (2026-09-10)
+        adj_now = self.coord.adjust_bill(bill["bill_id"], "100.00", "Late correction", record_type="ADJUSTMENT")
+        self.assertNotEqual(adj_now["created_at"], bill["due_date"])
+        self.assertIn("T", adj_now["created_at"])
+
+        # Explicit timestamp after due date
+        adj_exp = self.coord.adjust_bill(
+            bill["bill_id"],
+            "500.00",
+            "Damages billed later",
+            record_type="ADJUSTMENT",
+            created_at="2026-09-20T18:30:00Z",  # 2026-09-21T00:00:00+05:30 IST
+        )
+        self.assertEqual(adj_exp["created_at"], "2026-09-21T00:00:00+05:30")
+
+        # Historical report before 2026-09-21 excludes both adj_now and adj_exp
+        r_before = self.reports.dues_report(as_of="2026-09-20")
+        self.assertIn("3000.00", r_before)
+        # Historical report on 2026-09-21 includes adj_exp (500.00) -> 3500.00
+        r_after = self.reports.dues_report(as_of="2026-09-21")
+        self.assertIn("3500.00", r_after)
+        # Current dues include all valid adjustments (3000 + 100 + 500 = 3600.00)
+        self.assertEqual(self.coord.dues.get_student_dues("SADJ")["current_dues"], "3600.00")
+
+        # Legacy adjustment without created_at still works (falls back to month end)
+        bills = self.coord.store.load(BILLS_FILE)
+        bills.append({
+            "bill_id": f"ADJ-LEGACY-{bill['bill_id']}",
+            "record_type": "ADJUSTMENT",
+            "original_bill_id": bill["bill_id"],
+            "student_id": "SADJ",
+            "month": "2026-08",
+            "rent": "0.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": "250.00",
+            "paid": "0.00",
+            "due_date": "2026-09-10",
+            "status": "APPLIED",
+            "flags": [],
+            "reason": "Legacy adjustment",
+        })
+        self.coord.store.save(BILLS_FILE, bills)
+        self.assertIn("3250.00", self.reports.dues_report(as_of="2026-09-01"))
+        self.assertEqual(self.coord.dues.get_student_dues("SADJ")["current_dues"], "3850.00")
+
+    # --- Part E: Date and timezone normalization ---
+
+    def test_part_e_timezone_normalization_and_deposit_boundaries(self) -> None:
+        # Equivalent instants normalize to the same IST aware datetime
+        t_ist = parse_datetime("2026-08-08T23:59:59+05:30")
+        t_utc = parse_datetime("2026-08-08T18:29:59Z")
+        t_ny = parse_datetime("2026-08-08T14:29:59-04:00")
+        t_naive = parse_datetime("2026-08-08T23:59:59")
+        self.assertEqual(t_ist.tzinfo, INTERNAL_TIMEZONE)
+        self.assertEqual(t_ist, t_utc)
+        self.assertEqual(t_ist, t_ny)
+        self.assertEqual(t_ist, t_naive)
+
+        # Deposit deadline Day 7 23:59:59 IST boundaries
+        self.coord.on_allotment("STZ1", "R1", "2026-08-01", base_rent="4000", is_ac=False)
+        dep_before, ev_before = self.coord.pay_deposit("STZ1", "8000.00", "2026-08-08T23:59:58+05:30")
+        self.assertEqual(dep_before["status"], "PAID")
+        self.assertIsNone(ev_before)
+
+        self.coord.on_allotment("STZ2", "R1", "2026-08-01", base_rent="4000", is_ac=False)
+        dep_exact, ev_exact = self.coord.pay_deposit("STZ2", "8000.00", "2026-08-08T18:29:59Z")  # exact 23:59:59 IST
+        self.assertEqual(dep_exact["status"], "PAID")
+        self.assertIsNone(ev_exact)
+
+        # 1 second past deadline expressed in UTC (18:30:00Z == 2026-08-09T00:00:00+05:30) MUST expire!
+        self.coord.on_allotment("STZ3", "R1", "2026-08-01", base_rent="4000", is_ac=False)
+        dep_after, ev_after = self.coord.pay_deposit("STZ3", "8000.00", "2026-08-08T18:30:00Z")
+        self.assertEqual(dep_after["status"], "EXPIRED")
+        self.assertIsNotNone(ev_after)
+
+        # Equivalent UTC timestamp duplicate bill payment rejected
+        bill = self.coord.generate_bill(
+            "STZ4", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.pay_bill(bill["bill_id"], "1000.00", "2026-09-05T10:00:00+05:30")
+        with self.assertRaises(DuplicatePaymentError):
+            self.coord.pay_bill(bill["bill_id"], "1000.00", "2026-09-05T04:30:00Z")
+
+    # --- Part F: Settlement report date filter ---
+
+    def test_part_f_settlements_report_as_of_cumulative(self) -> None:
+        for sid, vdate in (("SS1", "2026-09-10"), ("SS2", "2026-09-15"), ("SS3", "2026-09-20")):
+            self.coord.on_allotment(sid, "R1", "2026-08-01", base_rent="4000", is_ac=False)
+            self.coord.pay_deposit(sid, "8000.00", "2026-08-02T10:00:00")
+            self.coord.on_permanent_vacate(sid, vdate, notice_days=7)
+
+        r_as_of = self.reports.settlements_report(as_of="2026-09-15")
+        self.assertIn("SS1", r_as_of)
+        self.assertIn("SS2", r_as_of)
+        self.assertNotIn("SS3", r_as_of)
+
+        r_all = self.reports.settlements_report()
+        self.assertIn("SS1", r_all)
+        self.assertIn("SS2", r_all)
+        self.assertIn("SS3", r_all)
+
+    # --- Part G: Strict boolean validation for is_ac ---
+
+    def test_part_g_strict_bool_validation(self) -> None:
+        class BadPricingProvider(FakeHostelMess):
+            def get_room_pricing(self, room_id: str) -> RoomPricing:
+                return RoomPricing(room_id=room_id, base_rent=Decimal("4000.00"), is_ac="false")  # type: ignore[arg-type]
+
+        bad_coord = IntegrationCoordinator(self.data_dir, hostel_mess_provider=BadPricingProvider())
+        for bad in ("true", "false", 0, 1, None):
+            with self.assertRaises(ValidationError):
+                effective_rent("4000", bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValidationError):
+                calculate_deposit("4000", bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValidationError):
+                self.coord.deposits.create_deposit("SB", "R1", "2026-08-01", "4000", bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValidationError):
+                self.coord.compute_rent(None, base_rent="4000", is_ac=bad)  # type: ignore[arg-type]
+        for bad_non_none in ("true", "false", 0, 1):
+            with self.assertRaises(ValidationError):
+                self.coord.on_allotment("SB", "R1", "2026-08-01", base_rent="4000", is_ac=bad_non_none)  # type: ignore[arg-type]
+        with self.assertRaises(ValidationError):
+            bad_coord.on_allotment("SB2", "R1", "2026-08-01")
+        with self.assertRaises(ValidationError):
+            bad_coord.compute_rent("R1")
+
+    # --- Part H: Multi-file save_many rollback ---
+
+    def test_part_h_save_many_rollback_on_partial_failure(self) -> None:
+        store = JsonStore(self.data_dir)
+        store.save(DEPOSITS_FILE, [{"deposit_id": "D-ORIG"}])
+        store.save(PAYMENTS_FILE, [{"payment_id": "P-ORIG"}])
+
+        real_replace = os.replace
+        calls = 0
+
+        def failing_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("Simulated disk failure on second file")
+            real_replace(src, dst)
+
+        with mock.patch("app.dal.json_store.os.replace", side_effect=failing_replace):
+            with self.assertRaises(StorageCorruptionError):
+                store.save_many({
+                    DEPOSITS_FILE: [{"deposit_id": "D-NEW"}],
+                    PAYMENTS_FILE: [{"payment_id": "P-NEW"}],
+                })
+
+        # First file must be rolled back to original content; second untouched
+        self.assertEqual(store.load(DEPOSITS_FILE), [{"deposit_id": "D-ORIG"}])
+        self.assertEqual(store.load(PAYMENTS_FILE), [{"payment_id": "P-ORIG"}])
+
+        # New file rollback: neither file left behind if second replace fails
+        fresh_dir = self.data_dir / "fresh"
+        fresh_store = JsonStore(fresh_dir)
+        calls = 0
+        with mock.patch("app.dal.json_store.os.replace", side_effect=failing_replace):
+            with self.assertRaises(StorageCorruptionError):
+                fresh_store.save_many({
+                    DEPOSITS_FILE: [{"deposit_id": "D1"}],
+                    SETTLEMENTS_FILE: [{"settlement_id": "S1"}],
+                })
+        self.assertFalse((fresh_dir / DEPOSITS_FILE).exists())
+        self.assertFalse((fresh_dir / SETTLEMENTS_FILE).exists())
+
+    # --- Part I: CLI smoke check across required commands ---
+
+    def test_part_i_cli_all_core_commands(self) -> None:
+        def run_cli(*args: str) -> str:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli_main(["--data-dir", str(self.data_dir), *args])
+            self.assertEqual(code, 0, f"CLI failed for {args}: {err.getvalue()}")
+            return out.getvalue()
+
+        run_cli("register-allotment", "--student", "SCLI", "--room", "R1", "--date", "2026-08-01", "--base-rent", "4000")
+        run_cli("pay-deposit", "--student", "SCLI", "--amount", "8000", "--date", "2026-08-02T10:00:00")
+        run_cli(
+            "generate-bill", "--student", "SCLI", "--month", "2026-08", "--rent", "4000",
+            "--mess", "0", "--rebate", "0", "--guest", "0", "--extras", "0",
+        )
+        pay_out = run_cli(
+            "pay-bill", "--bill-id", "BILL-2026-08-SCLI", "--amount", "4000", "--date", "2026-09-15T10:00:00"
+        )
+        self.assertIn("PAYMENT RECORDED", pay_out)
+        pen_out = run_cli("apply-penalties", "--date", "2026-09-16")
+        self.assertIn("amount=50.00", pen_out)
+        ppay_out = run_cli(
+            "pay-penalty", "--bill-id", "BILL-2026-08-SCLI", "--amount", "20.00",
+            "--date", "2026-09-17T10:00:00", "--payment-id", "PP-CLI-1",
+        )
+        self.assertIn("PENALTY PAYMENT RECORDED", ppay_out)
+        rev_out = run_cli(
+            "reverse-payment", "--payment-id", "PP-CLI-1", "--reason", "Test reversal", "--date", "2026-09-18T10:00:00"
+        )
+        self.assertIn("PAYMENT REVERSED", rev_out)
+        dues_out = run_cli("report", "--type", "dues", "--date", "2026-09-19")
+        self.assertIn("50.00", dues_out)
+        set_out = run_cli("settle-vacate", "--student", "SCLI", "--date", "2026-09-20", "--notice-days", "7")
+        self.assertIn("refund=7950.00", set_out)
+        srep_out = run_cli("report", "--type", "settlements", "--date", "2026-09-25")
+        self.assertIn("SCLI", srep_out)
 
 
 if __name__ == "__main__":
