@@ -5,10 +5,10 @@ from __future__ import annotations
 from datetime import date
 from decimal import Decimal
 
+from app.dal import json_store
 from app.dal.json_store import (
     BILLS_FILE,
     DEPOSITS_FILE,
-    DUES_FILE,
     SETTLEMENTS_FILE,
     JsonStore,
     money,
@@ -134,26 +134,9 @@ class ReportService:
         return rows
 
     def dues_report(self, *, as_of: str | None = None, hold_only: bool = False) -> str:
-        """Outstanding dues, penalties, and settlement recovery; recomputes when as_of is supplied."""
-        if as_of:
-            rows = self._dues_rows_as_of(parse_date(as_of), hold_only=hold_only)
-        else:
-            rows = []
-            for rec in self.store.load(DUES_FILE):
-                total_due = money(rec["current_dues"])
-                is_hold = rec["hold_status"] == "ACTIVE"
-                if hold_only and not is_hold:
-                    continue
-                if not hold_only and total_due <= Decimal("0.00"):
-                    continue
-                rows.append([
-                    rec["student_id"],
-                    rec.get("unpaid_bills", "0.00"),
-                    rec.get("penalties", "0.00"),
-                    rec.get("recovered", "0.00"),
-                    rec["current_dues"],
-                    rec["hold_status"],
-                ])
+        """Outstanding dues, penalties, and settlement recovery effective <= cutoff."""
+        cutoff = parse_date(as_of) if as_of else json_store.today_ist()
+        rows = self._dues_rows_as_of(cutoff, hold_only=hold_only)
         if not rows:
             return "No outstanding dues found."
         return _render_table(["Student", "Unpaid Bills", "Penalties", "Recovered", "Total Dues", "HOLD"], rows)

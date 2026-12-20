@@ -14,6 +14,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
@@ -1391,9 +1392,16 @@ class TestPS070Member3(unittest.TestCase):
         # On 2026-12-25, future payment takes effect
         self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-12-25"), Decimal("500.00"))
         self.assertIn("500.00", self.reports.dues_report(as_of="2026-12-25"))
-        # Current recorded ledger balance (no as_of_date; deterministic command-file model)
-        self.assertEqual(self.coord.billing.get_bill_balance(bid), Decimal("500.00"))
-        self.assertEqual(self.coord.dues.get_student_dues("SCHR")["current_dues"], "500.00")
+        # On 2026-12-20, future payment dated 2026-12-25 does NOT reduce current balance/dues
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 20)):
+            self.assertEqual(self.coord.billing.get_bill_balance(bid), Decimal("1500.00"))
+            self.assertEqual(self.coord.dues.get_student_dues("SCHR")["current_dues"], "1500.00")
+            self.assertIn("1500.00", self.reports.dues_report())
+        # Once today reaches 2026-12-25, the payment takes effect in current balance/dues
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 25)):
+            self.assertEqual(self.coord.billing.get_bill_balance(bid), Decimal("500.00"))
+            self.assertEqual(self.coord.dues.get_student_dues("SCHR")["current_dues"], "500.00")
+            self.assertIn("500.00", self.reports.dues_report())
 
     def test_audit_c_backdated_reversal_after_zero_penalty_assessment(self) -> None:
         # 1. Bill due 2026-09-10 paid in full on time
@@ -1430,6 +1438,69 @@ class TestPS070Member3(unittest.TestCase):
         created_next = self.coord.apply_penalties("2026-09-17")
         self.assertEqual(created_next[0]["days_late"], 5)
         self.assertEqual(created_next[0]["amount"], "50.00")
+
+    # --- Final Current-Balance & Advance-Payment Correction: Part C ---
+
+    def test_future_dated_bill_penalty_reversal_and_hold_isolation(self) -> None:
+        today = date(2026, 12, 20)
+        future_day = date(2026, 12, 25)
+
+        with mock.patch("app.dal.json_store.today_ist", return_value=today):
+            # Bill > 5000 with 2 consecutive snapshots -> HOLD ACTIVE
+            bill = self.coord.generate_bill(
+                "SFUT_NOW", "2026-10", "6000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+            )
+            self.coord.snapshot_dues("2026-10")
+            self.coord.snapshot_dues("2026-11")
+            self.assertEqual(self.coord.dues.get_student_dues("SFUT_NOW")["hold_status"], "ACTIVE")
+
+            # Future-dated full bill payment on 2026-12-25
+            self.coord.pay_bill(bill["bill_id"], "6000.00", "2026-12-25T10:00:00")
+            # 1, 2, 3: Does NOT reduce today's balance, dues, clear HOLD, or mark bill PAID
+            self.assertEqual(self.coord.billing.get_bill_balance(bill["bill_id"]), Decimal("6000.00"))
+            dues_now = self.coord.dues.get_student_dues("SFUT_NOW")
+            self.assertEqual(dues_now["current_dues"], "6000.00")
+            self.assertEqual(dues_now["hold_status"], "ACTIVE")
+            bill_rec = next(b for b in self.coord.store.load(BILLS_FILE) if b["bill_id"] == bill["bill_id"])
+            self.assertEqual(bill_rec["paid"], "0.00")
+            self.assertEqual(bill_rec["status"], "UNPAID")
+            # Double-collection rejected (committed balance already 0.00)
+            with self.assertRaises(InvalidAmountError):
+                self.coord.pay_bill(bill["bill_id"], "100.00", "2026-12-20T12:00:00")
+
+            # 5: Future-dated penalty payment does NOT reduce today's penalty balance
+            pen = self.coord.apply_penalties("2026-12-20")
+            self.assertEqual(pen[0]["amount"], "300.00")
+            self.coord.pay_penalty(bill["bill_id"], "300.00", "2026-12-25T10:00:00")
+            self.assertEqual(self.coord.dues.get_penalty_balance(bill["bill_id"]), Decimal("300.00"))
+            self.assertEqual(self.coord.dues.get_student_dues("SFUT_NOW")["penalties"], "300.00")
+
+            # 6: Future-dated reversal of a past payment does NOT alter today's balance before its date
+            b_rev = self.coord.generate_bill(
+                "SFREV", "2026-10", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+            )
+            p_past = self.coord.pay_bill(b_rev["bill_id"], "2000.00", "2026-12-10T10:00:00")
+            self.coord.reverse_payment(p_past["payment_id"], "Scheduled bounce", "2026-12-25T10:00:00")
+            self.assertEqual(self.coord.billing.get_bill_balance(b_rev["bill_id"]), Decimal("0.00"))
+            b_rev_rec = next(b for b in self.coord.store.load(BILLS_FILE) if b["bill_id"] == b_rev["bill_id"])
+            self.assertEqual(b_rev_rec["status"], "PAID")
+
+            # 7 & 8: Historical reports and settlement exclude all future events
+            self.assertIn("6300.00", self.reports.dues_report())
+            self.assertNotIn("SFREV", self.reports.dues_report(as_of="2026-12-20"))
+            self.coord.on_allotment("SFUT_NOW", "R1", "2026-10-01", base_rent="4000", is_ac=False)
+            self.coord.pay_deposit("SFUT_NOW", "8000.00", "2026-10-02T10:00:00")
+            settled = self.coord.on_permanent_vacate("SFUT_NOW", "2026-12-20", notice_days=7)
+            self.assertEqual(settled["dues"], "6300.00")
+            self.assertEqual(settled["refund"], "1700.00")
+
+        # 4: On 2026-12-25, future reversal takes effect and restores SFREV balance to 2000.00
+        with mock.patch("app.dal.json_store.today_ist", return_value=future_day):
+            self.assertEqual(self.coord.billing.get_bill_balance(b_rev["bill_id"]), Decimal("2000.00"))
+            self.assertIn("SFREV", self.reports.dues_report())
+            self.assertIn("2000.00", self.reports.dues_report(as_of="2026-12-25"))
+            # Penalty on bill was settled by 2026-12-20 recovery and future penalty pay -> 0.00
+            self.assertEqual(self.coord.dues.get_penalty_balance(bill["bill_id"]), Decimal("0.00"))
 
 
 if __name__ == "__main__":

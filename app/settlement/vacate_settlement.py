@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Any
 
+from app.dal import json_store
 from app.dal.json_store import (
     BILLS_FILE,
     DEPOSITS_FILE,
@@ -23,7 +24,7 @@ from app.dal.json_store import (
 )
 from app.exceptions import AlreadySettledError, DuplicateRecordError, RecordNotFoundError, ValidationError
 from app.finance.deposits import DepositService, deposit_cycle_id, is_deposit_settled
-from app.finance.penalties import PenaltyAndDuesService
+from app.finance.penalties import PenaltyAndDuesService, bill_effective_date
 
 NOTICE_DAYS_REQUIRED = 7
 FORFEITURE_RATE = Decimal("0.25")
@@ -238,10 +239,13 @@ class SettlementService:
             updates: dict[str, list[dict[str, Any]]] = {SETTLEMENTS_FILE: settlements}
             if recovered_total > Decimal("0.00"):
                 updates[PAYMENTS_FILE] = payments
-                # Refresh derived bill status cache while leaving original bill totals untouched.
+                sync_cutoff = json_store.today_ist()
+                # Refresh derived bill status cache as of today IST while leaving original bill totals untouched.
                 net_by_bill: dict[str, Decimal] = {}
                 total_by_bill: dict[str, Decimal] = {}
                 for b in bills:
+                    if bill_effective_date(b) > sync_cutoff:
+                        continue
                     if b.get("record_type", "BILL") == "BILL":
                         total_by_bill[b["bill_id"]] = total_by_bill.get(b["bill_id"], Decimal("0.00")) + money(
                             b["total"], allow_negative=True
@@ -252,6 +256,8 @@ class SettlementService:
                             b["total"], allow_negative=True
                         )
                 for p in payments:
+                    if parse_datetime(p["timestamp"]).date() > sync_cutoff:
+                        continue
                     if p["target_type"] == "BILL":
                         net_by_bill[p["target_id"]] = net_by_bill.get(p["target_id"], Decimal("0.00")) + money(
                             p["amount"], allow_negative=True

@@ -6,6 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
+from app.dal import json_store
 from app.dal.json_store import (
     BILLS_FILE,
     PAYMENTS_FILE,
@@ -202,8 +203,12 @@ class BillingService:
         bill_id: str,
         *,
         as_of_date: str | date | None = None,
+        include_future: bool = False,
     ) -> Decimal:
-        cutoff = parse_date(as_of_date) if as_of_date is not None else None
+        """Sum signed BILL ledger entries effective <= cutoff (or all entries if include_future=True)."""
+        cutoff = None if include_future else (
+            parse_date(as_of_date) if as_of_date is not None else json_store.today_ist()
+        )
         paid = Decimal("0.00")
         for p in payments:
             if p["target_type"] != "BILL" or p["target_id"] != bill_id:
@@ -214,13 +219,23 @@ class BillingService:
         return money(paid, allow_negative=True)
 
     def _sync_bill_status(
-        self, bills: list[dict[str, Any]], payments: list[dict[str, Any]], bill_id: str
+        self,
+        bills: list[dict[str, Any]],
+        payments: list[dict[str, Any]],
+        bill_id: str,
+        *,
+        as_of_date: str | date | None = None,
     ) -> Decimal:
+        cutoff = parse_date(as_of_date) if as_of_date is not None else json_store.today_ist()
         orig = next((b for b in bills if b["bill_id"] == bill_id), None)
         if orig is None:
             raise RecordNotFoundError(f"Bill not found: {bill_id}")
-        adj_total = self._bill_adjusted_total(bills, bill_id)
-        net_paid = self._net_payments_for_bill(payments, bill_id)
+        adj_total = Decimal("0.00")
+        for b in bills:
+            if (b["bill_id"] == bill_id or b.get("original_bill_id") == bill_id) and self._bill_effective_date(b) <= cutoff:
+                adj_total += money(b["total"], allow_negative=True)
+        adj_total = money(adj_total, allow_negative=True)
+        net_paid = self._net_payments_for_bill(payments, bill_id, as_of_date=cutoff)
         balance = money(max(Decimal("0.00"), adj_total - net_paid))
         orig["paid"] = fmt_money(max(Decimal("0.00"), net_paid))
         if balance == Decimal("0.00"):
@@ -233,23 +248,20 @@ class BillingService:
 
     def get_bill_balance(self, bill_id: str, *, as_of_date: str | date | None = None) -> Decimal:
         bid = require_non_empty(bill_id, "bill_id")
-        cutoff = parse_date(as_of_date) if as_of_date is not None else None
+        cutoff = parse_date(as_of_date) if as_of_date is not None else json_store.today_ist()
         bills = self.store.load(BILLS_FILE)
         orig = next((b for b in bills if b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL"), None)
         if orig is None:
             raise RecordNotFoundError(f"Bill not found: {bid}")
-        if cutoff is not None:
-            if self._bill_effective_date(orig) > cutoff:
-                return Decimal("0.00")
-            total = Decimal("0.00")
-            for b in bills:
-                if (b["bill_id"] == bid or b.get("original_bill_id") == bid) and self._bill_effective_date(b) <= cutoff:
-                    total += money(b["total"], allow_negative=True)
-            payments = self.store.load(PAYMENTS_FILE)
-            net_paid = self._net_payments_for_bill(payments, bid, as_of_date=cutoff)
-            return money(max(Decimal("0.00"), total - net_paid))
+        if self._bill_effective_date(orig) > cutoff:
+            return Decimal("0.00")
+        total = Decimal("0.00")
+        for b in bills:
+            if (b["bill_id"] == bid or b.get("original_bill_id") == bid) and self._bill_effective_date(b) <= cutoff:
+                total += money(b["total"], allow_negative=True)
         payments = self.store.load(PAYMENTS_FILE)
-        return money(max(Decimal("0.00"), self._bill_adjusted_total(bills, bid) - self._net_payments_for_bill(payments, bid)))
+        net_paid = self._net_payments_for_bill(payments, bid, as_of_date=cutoff)
+        return money(max(Decimal("0.00"), total - net_paid))
 
     def record_bill_payment(
         self,
@@ -302,12 +314,18 @@ class BillingService:
                         f"Duplicate payment detected for {bid} ({fmt_money(paid_amt)} at {ts})."
                     )
 
-            balance = money(
-                max(Decimal("0.00"), self._bill_adjusted_total(bills, bid) - self._net_payments_for_bill(payments, bid))
+            # Overpayment check uses total committed ledger entries (including future-dated)
+            # so a future-dated payment cannot be double-collected today.
+            committed_balance = money(
+                max(
+                    Decimal("0.00"),
+                    self._bill_adjusted_total(bills, bid)
+                    - self._net_payments_for_bill(payments, bid, include_future=True),
+                )
             )
-            if paid_amt > balance:
+            if paid_amt > committed_balance:
                 raise InvalidAmountError(
-                    f"Overpayment rejected for {bid}: payment {fmt_money(paid_amt)} exceeds balance {fmt_money(balance)}."
+                    f"Overpayment rejected for {bid}: payment {fmt_money(paid_amt)} exceeds balance {fmt_money(committed_balance)}."
                 )
 
             bill_eff = self._bill_effective_date(orig)

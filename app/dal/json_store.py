@@ -119,6 +119,11 @@ def now_iso() -> str:
     return datetime.now(INTERNAL_TIMEZONE).isoformat(timespec="seconds")
 
 
+def today_ist() -> date:
+    """Return the current calendar date in INTERNAL_TIMEZONE (IST)."""
+    return datetime.now(INTERNAL_TIMEZONE).date()
+
+
 def parse_date(value: str | date) -> date:
     """Parse ISO YYYY-MM-DD date; normalize aware datetimes to INTERNAL_TIMEZONE first."""
     if isinstance(value, datetime):
