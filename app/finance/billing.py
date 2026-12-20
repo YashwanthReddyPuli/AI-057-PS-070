@@ -232,7 +232,14 @@ class BillingService:
         payment_id: str | None = None,
         mode: str = "UNSPECIFIED",
     ) -> dict[str, Any]:
-        """Record a full or partial bill payment (append-only, duplicate-checked)."""
+        """Record a full or partial bill payment (append-only, duplicate-checked).
+
+        Advance payment policy: PS-070, SDD v1.4, and TDL v1.3 do not prohibit paying
+        an existing generated bill before its effective date (created_at, or month-end
+        for bills without created_at). Advance payments are therefore permitted, while
+        historical dues and penalty reconstructions keep the bill excluded until its
+        effective date so a bill never appears paid before it becomes effective.
+        """
         bid = require_non_empty(bill_id, "bill_id")
         paid_amt = money(amount, allow_zero=False)
         pay_dt = parse_datetime(paid_at)

@@ -259,9 +259,11 @@ def _run_file(
             continue
         try:
             tokens = shlex.split(line)
-            if tokens[0] == "run-file":
-                raise PS070Error("Nested run-file commands are not allowed.")
+            if not tokens:
+                continue
             sub_args = parser.parse_args(tokens)
+            if sub_args.command == "run-file":
+                raise PS070Error("Nested run-file commands are not allowed.")
             output = _dispatch(sub_args, coord, reports)
             print(output)
         except (PS070Error, SystemExit, ValueError) as exc:

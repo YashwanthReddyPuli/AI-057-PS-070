@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -1147,7 +1149,10 @@ class TestPS070Member3(unittest.TestCase):
             t.join()
         self.assertEqual(errors, [])
         self.assertEqual(len(conc_store.load(PAYMENTS_FILE)), 40)
-        self.assertFalse((conc_dir / LOCK_FILE).exists())
+        # OS-level lockfile intentionally remains on disk to prevent inode-unlink races;
+        # verify the lock is released and immediately acquirable after all threads exit.
+        with conc_store.transaction(timeout_seconds=0.5):
+            pass
 
     def test_final_g_cli_cycle_id_and_reverse_help(self) -> None:
         parser = build_parser()
@@ -1176,6 +1181,154 @@ class TestPS070Member3(unittest.TestCase):
         run_cli("pay-deposit", "--student", "SGC", "--amount", "8000", "--date", "2026-08-02T10:00:00", "--cycle-id", "TERM-1")
         s1 = run_cli("settle-vacate", "--student", "SGC", "--date", "2026-08-31", "--notice-days", "7", "--cycle-id", "TERM-1")
         self.assertIn("refund=8000.00", s1)
+
+    # --- Final Reliability Fix: Parts A, B, D ---
+
+    def test_reliability_a_stale_lock_killed_process_and_exception_release(self) -> None:
+        lock_dir = self.data_dir / "locktest"
+        store = JsonStore(lock_dir)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Leftover stale .ps070.lock file with a dead PID must NOT block acquisition
+        (lock_dir / LOCK_FILE).write_text("99999999\n", encoding="utf-8")
+        with store.transaction(timeout_seconds=0.5):
+            store.save(DEPOSITS_FILE, [{"deposit_id": "D1"}])
+        self.assertEqual(store.load(DEPOSITS_FILE), [{"deposit_id": "D1"}])
+
+        # 2. Exception inside a transaction releases the lock cleanly
+        with self.assertRaises(RuntimeError):
+            with store.transaction(timeout_seconds=0.5):
+                raise RuntimeError("boom inside tx")
+        with store.transaction(timeout_seconds=0.5):
+            pass
+
+        # 3. Forcibly killing a live child process holding the lock releases it immediately via OS kernel
+        repo_root = str(Path(__file__).resolve().parents[1])
+        holder_code = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {repo_root!r})\n"
+            "from app.dal.json_store import JsonStore\n"
+            f"s = JsonStore({str(lock_dir)!r})\n"
+            "with s.transaction(timeout_seconds=5.0):\n"
+            "    print('LOCKED', flush=True)\n"
+            "    time.sleep(30)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = proc.stdout.readline().strip() if proc.stdout else ""
+            self.assertEqual(ready, "LOCKED", proc.stderr.read() if (not ready and proc.stderr) else "")
+            # While child holds the OS lock, parent must time out quickly
+            with self.assertRaises(StorageCorruptionError):
+                with store.transaction(timeout_seconds=0.25):
+                    pass
+        finally:
+            proc.kill()
+            proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # Immediately after child termination, parent acquires the lock cleanly
+        with store.transaction(timeout_seconds=1.0):
+            store.save(DEPOSITS_FILE, [{"deposit_id": "AFTER-KILL"}])
+        self.assertEqual(store.load(DEPOSITS_FILE), [{"deposit_id": "AFTER-KILL"}])
+
+        # 4. Concurrent cross-process writes preserve every record
+        writer_code = (
+            "import sys\n"
+            f"sys.path.insert(0, {repo_root!r})\n"
+            "from app.dal.json_store import JsonStore, PAYMENTS_FILE\n"
+            f"s = JsonStore({str(lock_dir)!r})\n"
+            "wid = sys.argv[1]\n"
+            "for i in range(5):\n"
+            "    with s.transaction(timeout_seconds=5.0):\n"
+            "        recs = s.load(PAYMENTS_FILE)\n"
+            "        recs.append({'id': f'{wid}-{i}'})\n"
+            "        s.save(PAYMENTS_FILE, recs)\n"
+        )
+        p1 = subprocess.Popen([sys.executable, "-c", writer_code, "P1"])
+        p2 = subprocess.Popen([sys.executable, "-c", writer_code, "P2"])
+        self.assertEqual(p1.wait(timeout=10), 0)
+        self.assertEqual(p2.wait(timeout=10), 0)
+        self.assertEqual(len(store.load(PAYMENTS_FILE)), 10)
+
+    def test_reliability_b_bill_payment_chronology_and_advance_payments(self) -> None:
+        # Standard bill (month=2026-08, effective at month-end 2026-08-31, due 2026-09-10)
+        b_adv = self.coord.generate_bill(
+            "SADV", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        # Advance payment during the month (before 2026-08-31 effective date)
+        p_adv = self.coord.pay_bill(b_adv["bill_id"], "1000.00", "2026-08-20T10:00:00")
+        # Payment on effective date
+        self.coord.pay_bill(b_adv["bill_id"], "1000.00", "2026-08-31T10:00:00")
+        # Payment after effective date
+        self.coord.pay_bill(b_adv["bill_id"], "1000.00", "2026-09-05T10:00:00")
+
+        # Before bill effective date: bill is NOT reported as due/paid/negative
+        self.assertEqual(self.reports.dues_report(as_of="2026-08-25"), "No outstanding dues found.")
+        # On effective date: 3000 - 1000 (adv) - 1000 (eff) = 1000.00 due
+        self.assertIn("1000.00", self.reports.dues_report(as_of="2026-08-31"))
+        # After final payment: 0.00 due, and no penalty after due date
+        self.assertEqual(self.reports.dues_report(as_of="2026-09-05"), "No outstanding dues found.")
+        self.assertEqual(self.coord.apply_penalties("2026-09-15"), [])
+
+        # Reversal before original payment timestamp rejected; reversal after succeeds
+        with self.assertRaises(ValidationError):
+            self.coord.reverse_payment(p_adv["payment_id"], "Too early", "2026-08-20T09:59:59")
+        self.coord.reverse_payment(p_adv["payment_id"], "Reversed later", "2026-09-12T10:00:00")
+        self.assertEqual(self.coord.billing.get_bill_balance(b_adv["bill_id"]), Decimal("1000.00"))
+        self.assertIn("1000.00", self.reports.dues_report(as_of="2026-09-12"))
+
+        # Explicit created_at bill: payment before created_at does not show before created_at
+        bills = self.coord.store.load(BILLS_FILE)
+        bills.append({
+            "bill_id": "BILL-2026-08-SEXP",
+            "record_type": "BILL",
+            "original_bill_id": None,
+            "student_id": "SEXP",
+            "month": "2026-08",
+            "rent": "2000.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": "2000.00",
+            "paid": "0.00",
+            "due_date": "2026-09-10",
+            "status": "UNPAID",
+            "flags": [],
+            "reason": None,
+            "created_at": "2026-09-01",
+        })
+        self.coord.store.save(BILLS_FILE, bills)
+        self.coord.pay_bill("BILL-2026-08-SEXP", "500.00", "2026-08-28T10:00:00")
+        self.assertNotIn("SEXP", self.reports.dues_report(as_of="2026-08-31"))
+        r_sexp = self.reports.dues_report(as_of="2026-09-01")
+        self.assertIn("SEXP", r_sexp)
+        self.assertIn("1500.00", r_sexp)
+
+    def test_reliability_d_run_file_empty_quoted_line_and_nested_guard(self) -> None:
+        cmd_file = self.data_dir / "edge_cmds.txt"
+        cmd_file.write_text(
+            "\n".join([
+                '""',
+                f'--data-dir "{self.data_dir.as_posix()}" run-file --path "{cmd_file.as_posix()}"',
+            ]),
+            encoding="utf-8",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli_main(
+                ["--data-dir", str(self.data_dir), "run-file", "--path", str(cmd_file), "--continue-on-error"]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("Nested run-file commands are not allowed", err.getvalue())
 
 
 if __name__ == "__main__":

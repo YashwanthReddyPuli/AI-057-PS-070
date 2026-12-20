@@ -18,11 +18,46 @@ from typing import Any
 
 from app.exceptions import InvalidAmountError, StorageCorruptionError, ValidationError
 
+if os.name == "nt":
+    import msvcrt
+else:  # pragma: no cover
+    import fcntl
+
 _LOCK_REGISTRY_GUARD = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
 _THREAD_LOCK_DEPTH: dict[tuple[int, Path], int] = {}
 LOCK_FILE = ".ps070.lock"
 LOCK_TIMEOUT_SECONDS = 5.0
+
+
+def _try_acquire_os_lock(fd: int) -> bool:
+    """Attempt a non-blocking OS-level exclusive lock on fd.
+
+    OS-level locks are released automatically by the kernel if a process crashes
+    or is forcibly terminated, preventing permanent stale locks without deleting
+    the lockfile (which avoids inode-unlink races across processes).
+    """
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    try:  # pragma: no cover
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:  # pragma: no cover
+        return False
+
+
+def _release_os_lock(fd: int) -> None:
+    """Release an OS-level lock previously acquired on fd."""
+    if os.name == "nt":
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:  # pragma: no cover
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _get_path_lock(resolved_dir: Path) -> threading.RLock:
@@ -196,7 +231,13 @@ class JsonStore:
 
     @contextlib.contextmanager
     def transaction(self, *, timeout_seconds: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
-        """Serialize read-modify-write operations across threads and processes via a lockfile."""
+        """Serialize read-modify-write operations across threads and processes.
+
+        Uses a per-directory re-entrant thread lock plus an OS-level advisory file
+        lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX). Because the OS
+        releases advisory locks automatically when a process exits or crashes, a
+        leftover `.ps070.lock` file never permanently blocks subsequent runs.
+        """
         self.data_dir.mkdir(parents=True, exist_ok=True)
         resolved = self.data_dir.resolve()
         thread_key = (threading.get_ident(), resolved)
@@ -215,33 +256,41 @@ class JsonStore:
             lock_path = self.data_dir / LOCK_FILE
             deadline = time.monotonic() + timeout_seconds
             fd: int | None = None
-            while True:
-                try:
-                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                    os.write(fd, f"{os.getpid()}".encode("ascii"))
-                    break
-                except FileExistsError as exc:
+            locked = False
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+            except OSError as exc:
+                raise StorageCorruptionError(f"Failed opening storage lock {lock_path}: {exc}") from exc
+
+            try:
+                while True:
+                    if _try_acquire_os_lock(fd):
+                        locked = True
+                        break
                     if time.monotonic() >= deadline:
                         raise StorageCorruptionError(
                             f"Timed out waiting for storage lock {lock_path}."
-                        ) from exc
+                        )
                     time.sleep(0.01)
-                except OSError as exc:
-                    raise StorageCorruptionError(f"Failed acquiring storage lock {lock_path}: {exc}") from exc
 
-            _THREAD_LOCK_DEPTH[thread_key] = 1
-            try:
+                # Store owning PID for diagnostics only; lock ownership is enforced by the OS kernel.
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                except OSError:
+                    pass
+
+                _THREAD_LOCK_DEPTH[thread_key] = 1
                 yield
             finally:
                 _THREAD_LOCK_DEPTH.pop(thread_key, None)
-                if fd is not None:
+                if locked:
                     try:
-                        os.close(fd)
+                        _release_os_lock(fd)
                     except OSError:
                         pass
                 try:
-                    if lock_path.exists():
-                        lock_path.unlink()
+                    os.close(fd)
                 except OSError:
                     pass
 
