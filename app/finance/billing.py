@@ -13,10 +13,12 @@ from app.dal.json_store import (
     fmt_money,
     format_datetime,
     money,
+    month_end_date,
     next_month_due_date,
     now_iso,
     parse_date,
     parse_datetime,
+    parse_event_date,
     require_non_empty,
     validate_month,
 )
@@ -190,11 +192,25 @@ class BillingService:
                 total += money(b["total"], allow_negative=True)
         return money(total, allow_negative=True)
 
-    def _net_payments_for_bill(self, payments: list[dict[str, Any]], bill_id: str) -> Decimal:
+    def _bill_effective_date(self, bill: dict[str, Any]) -> date:
+        raw = bill.get("effective_date") or bill.get("created_at")
+        return parse_event_date(raw) if raw else month_end_date(bill["month"])
+
+    def _net_payments_for_bill(
+        self,
+        payments: list[dict[str, Any]],
+        bill_id: str,
+        *,
+        as_of_date: str | date | None = None,
+    ) -> Decimal:
+        cutoff = parse_date(as_of_date) if as_of_date is not None else None
         paid = Decimal("0.00")
         for p in payments:
-            if p["target_type"] == "BILL" and p["target_id"] == bill_id:
-                paid += money(p["amount"], allow_negative=True)
+            if p["target_type"] != "BILL" or p["target_id"] != bill_id:
+                continue
+            if cutoff is not None and parse_datetime(p["timestamp"]).date() > cutoff:
+                continue
+            paid += money(p["amount"], allow_negative=True)
         return money(paid, allow_negative=True)
 
     def _sync_bill_status(
@@ -215,11 +231,23 @@ class BillingService:
             orig["status"] = "UNPAID"
         return balance
 
-    def get_bill_balance(self, bill_id: str) -> Decimal:
+    def get_bill_balance(self, bill_id: str, *, as_of_date: str | date | None = None) -> Decimal:
         bid = require_non_empty(bill_id, "bill_id")
+        cutoff = parse_date(as_of_date) if as_of_date is not None else None
         bills = self.store.load(BILLS_FILE)
-        if not any(b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL" for b in bills):
+        orig = next((b for b in bills if b["bill_id"] == bid and b.get("record_type", "BILL") == "BILL"), None)
+        if orig is None:
             raise RecordNotFoundError(f"Bill not found: {bid}")
+        if cutoff is not None:
+            if self._bill_effective_date(orig) > cutoff:
+                return Decimal("0.00")
+            total = Decimal("0.00")
+            for b in bills:
+                if (b["bill_id"] == bid or b.get("original_bill_id") == bid) and self._bill_effective_date(b) <= cutoff:
+                    total += money(b["total"], allow_negative=True)
+            payments = self.store.load(PAYMENTS_FILE)
+            net_paid = self._net_payments_for_bill(payments, bid, as_of_date=cutoff)
+            return money(max(Decimal("0.00"), total - net_paid))
         payments = self.store.load(PAYMENTS_FILE)
         return money(max(Decimal("0.00"), self._bill_adjusted_total(bills, bid) - self._net_payments_for_bill(payments, bid)))
 
@@ -282,6 +310,8 @@ class BillingService:
                     f"Overpayment rejected for {bid}: payment {fmt_money(paid_amt)} exceeds balance {fmt_money(balance)}."
                 )
 
+            bill_eff = self._bill_effective_date(orig)
+            is_advance = pay_dt.date() < bill_eff
             rec = {
                 "payment_id": pid,
                 "student_id": orig["student_id"],
@@ -292,8 +322,10 @@ class BillingService:
                 "mode": mode,
                 "timestamp": ts,
                 "original_record_id": None,
-                "reason": "Monthly bill payment",
+                "reason": "Advance bill payment" if is_advance else "Monthly bill payment",
             }
+            if is_advance:
+                rec["is_advance"] = True
             payments.append(rec)
             self._sync_bill_status(bills, payments, bid)
             self.store.save_many({PAYMENTS_FILE: payments, BILLS_FILE: bills})

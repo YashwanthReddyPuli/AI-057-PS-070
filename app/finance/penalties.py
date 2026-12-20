@@ -63,6 +63,16 @@ def has_consecutive_hold(snapshots: list[dict[str, Any]]) -> bool:
     return money(prev["amount"]) > HOLD_DUES_THRESHOLD and money(curr["amount"]) > HOLD_DUES_THRESHOLD
 
 
+def bill_effective_date(bill: dict[str, Any]) -> date:
+    """Return a bill or adjustment's effective date for historical reconstruction (DEC-019).
+
+    Prefers explicit ``effective_date`` when present, then legacy/existing ``created_at``,
+    and otherwise falls back to the last calendar day of ``month``.
+    """
+    raw = bill.get("effective_date") or bill.get("created_at")
+    return parse_event_date(raw) if raw else month_end_date(bill["month"])
+
+
 def calculate_bill_penalty_as_of(
     bill: dict[str, Any],
     adjustments: list[dict[str, Any]],
@@ -85,7 +95,7 @@ def calculate_bill_penalty_as_of(
     if as_of <= due:
         return 0, Decimal("0.00")
 
-    bill_eff = parse_event_date(bill["created_at"]) if bill.get("created_at") else month_end_date(bill["month"])
+    bill_eff = bill_effective_date(bill)
     if bill_eff > as_of:
         return 0, Decimal("0.00")
 
@@ -94,7 +104,7 @@ def calculate_bill_penalty_as_of(
     for adj in adjustments:
         if adj.get("original_bill_id") != bid:
             continue
-        adj_eff = parse_event_date(adj["created_at"]) if adj.get("created_at") else month_end_date(adj["month"])
+        adj_eff = bill_effective_date(adj)
         if adj_eff <= as_of:
             deltas.append((adj_eff, money(adj["total"], allow_negative=True)))
 
@@ -147,23 +157,31 @@ class PenaltyAndDuesService:
         self,
         bills: list[dict[str, Any]] | None = None,
         payments: list[dict[str, Any]] | None = None,
+        *,
+        as_of_date: str | date | None = None,
     ) -> tuple[dict[str, Decimal], dict[str, dict[str, Any]]]:
         bills = self.store.load(BILLS_FILE) if bills is None else bills
         payments = self.store.load(PAYMENTS_FILE) if payments is None else payments
+        cutoff = parse_date(as_of_date) if as_of_date is not None else None
 
         totals: dict[str, Decimal] = {}
         bill_map: dict[str, dict[str, Any]] = {}
         for b in bills:
+            if cutoff is not None and bill_effective_date(b) > cutoff:
+                continue
             if b.get("record_type", "BILL") == "BILL":
                 bid = b["bill_id"]
                 bill_map[bid] = b
                 totals[bid] = totals.get(bid, Decimal("0.00")) + money(b["total"], allow_negative=True)
             else:
                 oid = b["original_bill_id"]
-                totals[oid] = totals.get(oid, Decimal("0.00")) + money(b["total"], allow_negative=True)
+                if cutoff is None or oid in bill_map:
+                    totals[oid] = totals.get(oid, Decimal("0.00")) + money(b["total"], allow_negative=True)
 
         net_paid: dict[str, Decimal] = {}
         for p in payments:
+            if cutoff is not None and parse_datetime(p["timestamp"]).date() > cutoff:
+                continue
             if p["target_type"] == "BILL":
                 bid = p["target_id"]
                 net_paid[bid] = net_paid.get(bid, Decimal("0.00")) + money(p["amount"], allow_negative=True)
@@ -459,7 +477,7 @@ class PenaltyAndDuesService:
         bill_student: dict[str, str] = {}
         for b in bills:
             rec_type = b.get("record_type", "BILL")
-            eff_date = parse_event_date(b["created_at"]) if b.get("created_at") else month_end_date(b["month"])
+            eff_date = bill_effective_date(b)
             if rec_type == "BILL":
                 if eff_date <= as_of:
                     bid = b["bill_id"]
@@ -541,7 +559,7 @@ class PenaltyAndDuesService:
         for b in bills:
             if b["student_id"] != sid:
                 continue
-            eff_date = parse_event_date(b["created_at"]) if b.get("created_at") else month_end_date(b["month"])
+            eff_date = bill_effective_date(b)
             if eff_date > as_of:
                 continue
             if b.get("record_type", "BILL") == "BILL":

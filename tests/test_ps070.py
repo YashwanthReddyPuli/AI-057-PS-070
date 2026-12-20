@@ -1330,6 +1330,107 @@ class TestPS070Member3(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Nested run-file commands are not allowed", err.getvalue())
 
+    # --- Final Payment Chronology Audit: Parts A, B, C ---
+
+    def test_audit_a_b_advance_flag_effective_date_and_future_payment(self) -> None:
+        # Bill with explicit created_at earlier than effective_date
+        bills = self.coord.store.load(BILLS_FILE)
+        bills.append({
+            "bill_id": "BILL-2026-11-SCHR",
+            "record_type": "BILL",
+            "original_bill_id": None,
+            "student_id": "SCHR",
+            "month": "2026-11",
+            "rent": "4000.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": "4000.00",
+            "paid": "0.00",
+            "due_date": "2026-12-10",
+            "status": "UNPAID",
+            "flags": [],
+            "reason": None,
+            "created_at": "2026-11-25",
+            "effective_date": "2026-11-30",
+        })
+        self.coord.store.save(BILLS_FILE, bills)
+        bid = "BILL-2026-11-SCHR"
+
+        # 1. Payment before created_at (advance payment)
+        p1 = self.coord.pay_bill(bid, "500.00", "2026-11-20T10:00:00")
+        self.assertTrue(p1.get("is_advance"))
+        self.assertEqual(p1["reason"], "Advance bill payment")
+
+        # 2. Payment between created_at and effective_date (still advance relative to effective_date)
+        p2 = self.coord.pay_bill(bid, "500.00", "2026-11-28T10:00:00")
+        self.assertTrue(p2.get("is_advance"))
+
+        # 3. Payment on effective_date (regular payment)
+        p3 = self.coord.pay_bill(bid, "1000.00", "2026-11-30T10:00:00")
+        self.assertNotIn("is_advance", p3)
+        self.assertEqual(p3["reason"], "Monthly bill payment")
+
+        # 4. Payment after effective_date (regular payment)
+        p4 = self.coord.pay_bill(bid, "500.00", "2026-12-05T10:00:00")
+        self.assertNotIn("is_advance", p4)
+
+        # 5. Future-dated payment (2026-12-25) relative to 2026-12-20 cutoff
+        self.coord.pay_bill(bid, "1000.00", "2026-12-25T10:00:00")
+
+        # Historical views at every event date
+        self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-11-29"), Decimal("0.00"))
+        self.assertEqual(self.reports.dues_report(as_of="2026-11-29"), "No outstanding dues found.")
+        self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-11-30"), Decimal("2000.00"))
+        self.assertIn("2000.00", self.reports.dues_report(as_of="2026-11-30"))
+        self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-12-05"), Decimal("1500.00"))
+        # As of 2026-12-20, future payment dated 2026-12-25 has NOT reduced balance
+        self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-12-20"), Decimal("1500.00"))
+        self.assertIn("1500.00", self.reports.dues_report(as_of="2026-12-20"))
+        # On 2026-12-25, future payment takes effect
+        self.assertEqual(self.coord.billing.get_bill_balance(bid, as_of_date="2026-12-25"), Decimal("500.00"))
+        self.assertIn("500.00", self.reports.dues_report(as_of="2026-12-25"))
+        # Current recorded ledger balance (no as_of_date; deterministic command-file model)
+        self.assertEqual(self.coord.billing.get_bill_balance(bid), Decimal("500.00"))
+        self.assertEqual(self.coord.dues.get_student_dues("SCHR")["current_dues"], "500.00")
+
+    def test_audit_c_backdated_reversal_after_zero_penalty_assessment(self) -> None:
+        # 1. Bill due 2026-09-10 paid in full on time
+        bill = self.coord.generate_bill(
+            "SBACK", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        pay = self.coord.pay_bill(bill["bill_id"], "3000.00", "2026-09-10T10:00:00")
+
+        # 2. Assess penalties on 2026-09-16 -> none created
+        self.assertEqual(self.coord.apply_penalties("2026-09-16"), [])
+        self.assertEqual(self.coord.store.load(PENALTIES_FILE), [])
+
+        # 3. Valid backdated reversal on 2026-09-12 (>= payment date 2026-09-10)
+        rev = self.coord.reverse_payment(pay["payment_id"], "Cheque returned", "2026-09-12T10:00:00")
+
+        # 4. Re-assess on 2026-09-16 -> Sept 13..16 unpaid = 4 days = Rs 40.00
+        created = self.coord.apply_penalties("2026-09-16")
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0]["days_late"], 4)
+        self.assertEqual(created[0]["amount"], "40.00")
+
+        # 5. Append-only history intact; dues = 3000 + 40 = 3040.00
+        pay_ids = {p["payment_id"] for p in self.coord.store.load(PAYMENTS_FILE)}
+        self.assertIn(pay["payment_id"], pay_ids)
+        self.assertIn(rev["payment_id"], pay_ids)
+        dues = self.coord.dues.get_student_dues("SBACK")
+        self.assertEqual(dues["unpaid_bills"], "3000.00")
+        self.assertEqual(dues["penalties"], "40.00")
+        self.assertEqual(dues["current_dues"], "3040.00")
+
+        # Same-date re-assessment still enforces append-only uniqueness; next date appends updated record
+        with self.assertRaises(DuplicatePenaltyError):
+            self.coord.apply_penalties("2026-09-16")
+        created_next = self.coord.apply_penalties("2026-09-17")
+        self.assertEqual(created_next[0]["days_late"], 5)
+        self.assertEqual(created_next[0]["amount"], "50.00")
+
 
 if __name__ == "__main__":
     unittest.main()
