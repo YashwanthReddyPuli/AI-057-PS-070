@@ -1502,6 +1502,146 @@ class TestPS070Member3(unittest.TestCase):
             # Penalty on bill was settled by 2026-12-20 recovery and future penalty pay -> 0.00
             self.assertEqual(self.coord.dues.get_penalty_balance(bill["bill_id"]), Decimal("0.00"))
 
+    # --- Final Bill Status & Advance Payment Correction: Part D ---
+
+    def test_bill_status_sync_future_payment_and_reversal_without_new_tx(self) -> None:
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 20)):
+            bill = self.coord.generate_bill(
+                "SLIVE", "2026-10", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+            )
+            pay = self.coord.pay_bill(bill["bill_id"], "3000.00", "2026-12-25T10:00:00")
+            rep_20 = self.reports.monthly_bills_report(month="2026-10", student_id="SLIVE")
+            self.assertIn("0.00", rep_20)
+            self.assertIn("UNPAID", rep_20)
+            self.assertNotIn("PAID", rep_20.replace("UNPAID", ""))
+
+        # Calendar advances to 2026-12-25 with NO new transaction -> report reflects PAID
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 25)):
+            rep_25 = self.reports.monthly_bills_report(month="2026-10", student_id="SLIVE")
+            self.assertIn("3000.00", rep_25)
+            self.assertIn("PAID", rep_25)
+            self.assertNotIn("UNPAID", rep_25)
+            # Record a future reversal for 2026-12-28 -> still PAID on 2026-12-25
+            self.coord.reverse_payment(pay["payment_id"], "Future return", "2026-12-28T10:00:00")
+            rep_25_after = self.reports.monthly_bills_report(month="2026-10", student_id="SLIVE")
+            self.assertIn("3000.00", rep_25_after)
+            self.assertIn("PAID", rep_25_after)
+
+        # Calendar advances to 2026-12-28 with NO new transaction -> report restores UNPAID
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 28)):
+            rep_28 = self.reports.monthly_bills_report(month="2026-10", student_id="SLIVE")
+            self.assertIn("UNPAID", rep_28)
+            self.assertNotIn("PAID", rep_28.replace("UNPAID", ""))
+
+    def test_advance_payment_never_marks_ineffective_bill_paid(self) -> None:
+        bills = self.coord.store.load(BILLS_FILE)
+        bills.append({
+            "bill_id": "BILL-2026-11-SADVF",
+            "record_type": "BILL",
+            "original_bill_id": None,
+            "student_id": "SADVF",
+            "month": "2026-11",
+            "rent": "4000.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": "4000.00",
+            "paid": "0.00",
+            "due_date": "2026-12-10",
+            "status": "PENDING",
+            "flags": [],
+            "reason": None,
+            "created_at": "2026-11-25",
+            "effective_date": "2026-11-30",
+        })
+        bills.append({
+            "bill_id": "BILL-2026-11-SADVP",
+            "record_type": "BILL",
+            "original_bill_id": None,
+            "student_id": "SADVP",
+            "month": "2026-11",
+            "rent": "4000.00",
+            "mess": "0.00",
+            "rebate": "0.00",
+            "guest": "0.00",
+            "extras": "0.00",
+            "total": "4000.00",
+            "paid": "0.00",
+            "due_date": "2026-12-10",
+            "status": "PENDING",
+            "flags": [],
+            "reason": None,
+            "created_at": "2026-11-25",
+            "effective_date": "2026-11-30",
+        })
+        self.coord.store.save(BILLS_FILE, bills)
+
+        # Before created_at (2026-11-20): advance payment of 2000 on SADVF
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 11, 20)):
+            p1 = self.coord.pay_bill("BILL-2026-11-SADVF", "2000.00", "2026-11-20T10:00:00")
+            self.assertTrue(p1.get("is_advance"))
+            rep = self.reports.monthly_bills_report(month="2026-11", student_id="SADVF")
+            self.assertIn("2000.00", rep)
+            self.assertIn("PENDING", rep)
+            self.assertNotIn("PAID", rep)
+
+        # Between created_at and effective_date (2026-11-28): remaining 2000 on SADVF & 1500 on SADVP
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 11, 28)):
+            p2 = self.coord.pay_bill("BILL-2026-11-SADVF", "2000.00", "2026-11-28T10:00:00")
+            self.assertTrue(p2.get("is_advance"))
+            p3 = self.coord.pay_bill("BILL-2026-11-SADVP", "1500.00", "2026-11-28T10:00:00")
+            self.assertTrue(p3.get("is_advance"))
+            # Full 4000 paid before effective_date MUST still show PENDING, never PAID
+            sadvf_rec = next(b for b in self.coord.store.load(BILLS_FILE) if b["bill_id"] == "BILL-2026-11-SADVF")
+            self.assertEqual(sadvf_rec["paid"], "4000.00")
+            self.assertEqual(sadvf_rec["status"], "PENDING")
+            self.assertIn("PENDING", self.reports.monthly_bills_report(month="2026-11", student_id="SADVF"))
+
+        # On effective_date (2026-11-30): SADVF becomes PAID, SADVP becomes PARTIAL (2500 balance)
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 11, 30)):
+            rep_f = self.reports.monthly_bills_report(month="2026-11", student_id="SADVF")
+            self.assertIn("4000.00", rep_f)
+            self.assertIn("PAID", rep_f)
+            rep_p = self.reports.monthly_bills_report(month="2026-11", student_id="SADVP")
+            self.assertIn("1500.00", rep_p)
+            self.assertIn("PARTIAL", rep_p)
+            self.assertEqual(self.coord.billing.get_bill_balance("BILL-2026-11-SADVP"), Decimal("2500.00"))
+
+        # After effective_date (2026-12-05): regular payment clears SADVP
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 5)):
+            p4 = self.coord.pay_bill("BILL-2026-11-SADVP", "2500.00", "2026-12-05T10:00:00")
+            self.assertNotIn("is_advance", p4)
+            self.assertIn("PAID", self.reports.monthly_bills_report(month="2026-11", student_id="SADVP"))
+
+    def test_future_dated_adjustment_does_not_alter_collectible_today(self) -> None:
+        with mock.patch("app.dal.json_store.today_ist", return_value=date(2026, 12, 20)):
+            # Future CREDIT_NOTE (-1500 on 2026-12-25) must NOT reduce collectible balance today
+            b_cr = self.coord.generate_bill(
+                "SFCR", "2026-10", "4000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+            )
+            self.coord.adjust_bill(
+                b_cr["bill_id"], "1500.00", "Future credit", record_type="CREDIT_NOTE", created_at="2026-12-25"
+            )
+            self.assertEqual(self.coord.billing.get_bill_balance(b_cr["bill_id"]), Decimal("4000.00"))
+            self.coord.pay_bill(b_cr["bill_id"], "4000.00", "2026-12-20T12:00:00")
+
+            # Future debit ADJUSTMENT (+500 on 2026-12-25) must NOT inflate collectible balance today
+            b_adj = self.coord.generate_bill(
+                "SFAD", "2026-10", "4000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+            )
+            self.coord.adjust_bill(
+                b_adj["bill_id"], "500.00", "Future fee", record_type="ADJUSTMENT", created_at="2026-12-25"
+            )
+            with self.assertRaises(InvalidAmountError):
+                self.coord.pay_bill(b_adj["bill_id"], "4200.00", "2026-12-20T12:00:00")
+            # Double-collection from committed future payment is still blocked
+            self.coord.pay_bill(b_adj["bill_id"], "1000.00", "2026-12-25T10:00:00")
+            with self.assertRaises(InvalidAmountError):
+                self.coord.pay_bill(b_adj["bill_id"], "3500.00", "2026-12-20T13:00:00")
+            # Paying exact remaining balance as of 2026-12-25 (4500 - 1000 = 3500) succeeds
+            self.coord.pay_bill(b_adj["bill_id"], "3500.00", "2026-12-25T11:00:00")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,12 +9,15 @@ from app.dal import json_store
 from app.dal.json_store import (
     BILLS_FILE,
     DEPOSITS_FILE,
+    PAYMENTS_FILE,
     SETTLEMENTS_FILE,
     JsonStore,
+    fmt_money,
     money,
     parse_date,
     validate_month,
 )
+from app.finance.billing import BillingService
 from app.finance.penalties import PenaltyAndDuesService
 from app.integration.contracts import AllotmentRoomProvider
 
@@ -81,9 +84,12 @@ class ReportService:
         return _render_table(["Student", "Hostel", "Room", "Type", "Flags", "Deposit Status"], rows)
 
     def monthly_bills_report(self, *, month: str | None = None, student_id: str | None = None) -> str:
-        """Monthly bills and adjustments from bills.json."""
+        """Monthly bills and adjustments; derives paid/status dynamically as of today IST."""
         period = validate_month(month) if month else None
         bills = self.store.load(BILLS_FILE)
+        payments = self.store.load(PAYMENTS_FILE)
+        billing = BillingService(self.store)
+        cutoff = json_store.today_ist()
         filtered = [
             b
             for b in bills
@@ -91,10 +97,18 @@ class ReportService:
         ]
         if not filtered:
             return "No bills for period"
-        rows = [
-            [
+        rows: list[list[str]] = []
+        for b in filtered:
+            rec_type = b.get("record_type", "BILL")
+            if rec_type == "BILL":
+                _, shown_paid, status = billing.compute_bill_display_state(bills, payments, b, as_of_date=cutoff)
+                paid_str = fmt_money(shown_paid)
+            else:
+                paid_str = b["paid"]
+                status = b["status"]
+            rows.append([
                 b["bill_id"],
-                b.get("record_type", "BILL"),
+                rec_type,
                 b["student_id"],
                 b["rent"],
                 b["mess"],
@@ -102,11 +116,9 @@ class ReportService:
                 b["guest"],
                 b["extras"],
                 b["total"],
-                b["paid"],
-                b["status"],
-            ]
-            for b in filtered
-        ]
+                paid_str,
+                status,
+            ])
         return _render_table(
             ["Bill ID", "Type", "Student", "Rent", "Mess", "Rebate", "Guest", "Extras", "Total", "Paid", "Status"],
             rows,

@@ -218,6 +218,62 @@ class BillingService:
             paid += money(p["amount"], allow_negative=True)
         return money(paid, allow_negative=True)
 
+    def _effective_bill_total_for_collection(
+        self,
+        bills: list[dict[str, Any]],
+        bill_id: str,
+        cutoff: date,
+    ) -> Decimal:
+        """Compute bill total for payment collection: original bill + adjustments <= cutoff.
+
+        Always includes the original bill total so legitimate advance payments against
+        a not-yet-effective bill are permitted, while excluding future-dated credit or
+        debit adjustments that have not taken effect by ``cutoff``.
+        """
+        total = Decimal("0.00")
+        for b in bills:
+            if b["bill_id"] == bill_id and b.get("record_type", "BILL") == "BILL":
+                total += money(b["total"], allow_negative=True)
+            elif b.get("original_bill_id") == bill_id and self._bill_effective_date(b) <= cutoff:
+                total += money(b["total"], allow_negative=True)
+        return money(total, allow_negative=True)
+
+    def compute_bill_display_state(
+        self,
+        bills: list[dict[str, Any]],
+        payments: list[dict[str, Any]],
+        bill: dict[str, Any],
+        *,
+        as_of_date: str | date | None = None,
+    ) -> tuple[Decimal, Decimal, str]:
+        """Return (balance, effective_paid, status) for a BILL record as of cutoff.
+
+        A bill whose effective date is strictly after ``cutoff`` is never reported
+        as PAID; any payments recorded against it before its effective date are
+        preserved and reported as paid with status ``PENDING``.
+        """
+        cutoff = parse_date(as_of_date) if as_of_date is not None else json_store.today_ist()
+        bill_id = bill["bill_id"]
+        net_paid = self._net_payments_for_bill(payments, bill_id, as_of_date=cutoff)
+        shown_paid = money(max(Decimal("0.00"), net_paid))
+
+        if self._bill_effective_date(bill) > cutoff:
+            return Decimal("0.00"), shown_paid, "PENDING"
+
+        adj_total = Decimal("0.00")
+        for b in bills:
+            if (b["bill_id"] == bill_id or b.get("original_bill_id") == bill_id) and self._bill_effective_date(b) <= cutoff:
+                adj_total += money(b["total"], allow_negative=True)
+        adj_total = money(adj_total, allow_negative=True)
+        balance = money(max(Decimal("0.00"), adj_total - net_paid))
+        if balance == Decimal("0.00"):
+            status = "PAID"
+        elif net_paid > Decimal("0.00"):
+            status = "PARTIAL"
+        else:
+            status = "UNPAID"
+        return balance, shown_paid, status
+
     def _sync_bill_status(
         self,
         bills: list[dict[str, Any]],
@@ -226,24 +282,14 @@ class BillingService:
         *,
         as_of_date: str | date | None = None,
     ) -> Decimal:
-        cutoff = parse_date(as_of_date) if as_of_date is not None else json_store.today_ist()
         orig = next((b for b in bills if b["bill_id"] == bill_id), None)
         if orig is None:
             raise RecordNotFoundError(f"Bill not found: {bill_id}")
-        adj_total = Decimal("0.00")
-        for b in bills:
-            if (b["bill_id"] == bill_id or b.get("original_bill_id") == bill_id) and self._bill_effective_date(b) <= cutoff:
-                adj_total += money(b["total"], allow_negative=True)
-        adj_total = money(adj_total, allow_negative=True)
-        net_paid = self._net_payments_for_bill(payments, bill_id, as_of_date=cutoff)
-        balance = money(max(Decimal("0.00"), adj_total - net_paid))
-        orig["paid"] = fmt_money(max(Decimal("0.00"), net_paid))
-        if balance == Decimal("0.00"):
-            orig["status"] = "PAID"
-        elif net_paid > Decimal("0.00"):
-            orig["status"] = "PARTIAL"
-        else:
-            orig["status"] = "UNPAID"
+        balance, shown_paid, status = self.compute_bill_display_state(
+            bills, payments, orig, as_of_date=as_of_date
+        )
+        orig["paid"] = fmt_money(shown_paid)
+        orig["status"] = status
         return balance
 
     def get_bill_balance(self, bill_id: str, *, as_of_date: str | date | None = None) -> Decimal:
@@ -314,13 +360,15 @@ class BillingService:
                         f"Duplicate payment detected for {bid} ({fmt_money(paid_amt)} at {ts})."
                     )
 
-            # Overpayment check uses total committed ledger entries (including future-dated)
-            # so a future-dated payment cannot be double-collected today.
+            # Overpayment check excludes future-dated adjustments (effective > max(today, pay_date))
+            # so a future credit note cannot reduce the amount collectible today, while still
+            # netting all committed payments (including future-dated) to prevent double collection.
+            collection_cutoff = max(json_store.today_ist(), pay_dt.date())
+            collectible_total = self._effective_bill_total_for_collection(bills, bid, collection_cutoff)
             committed_balance = money(
                 max(
                     Decimal("0.00"),
-                    self._bill_adjusted_total(bills, bid)
-                    - self._net_payments_for_bill(payments, bid, include_future=True),
+                    collectible_total - self._net_payments_for_bill(payments, bid, include_future=True),
                 )
             )
             if paid_amt > committed_balance:
