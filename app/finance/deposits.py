@@ -23,6 +23,7 @@ from app.exceptions import (
     DuplicatePaymentError,
     InvalidAmountError,
     RecordNotFoundError,
+    ValidationError,
 )
 from app.finance.rent import effective_rent
 from app.integration.contracts import DepositExpiredEvent
@@ -102,42 +103,43 @@ class DepositService:
         flag = require_bool(is_ac, "is_ac")
         requested_cycle = require_non_empty(cycle_id, "cycle_id") if cycle_id is not None else None
 
-        deposits = self.store.load(DEPOSITS_FILE)
-        settlements = self.store.load(SETTLEMENTS_FILE)
+        with self.store.transaction():
+            deposits = self.store.load(DEPOSITS_FILE)
+            settlements = self.store.load(SETTLEMENTS_FILE)
 
-        for rec in deposits:
-            if rec["student_id"] != sid:
-                continue
-            if requested_cycle is not None and deposit_cycle_id(rec) == requested_cycle:
-                raise DuplicateDepositError(
-                    f"Deposit {rec['deposit_id']} already exists for cycle {requested_cycle} ({sid})."
-                )
-            if rec["status"] in ("PENDING", "PAID") and not is_deposit_settled(rec, settlements):
-                raise DuplicateDepositError(
-                    f"Active deposit {rec['deposit_id']} ({rec['status']}) already exists for {sid}."
-                )
+            for rec in deposits:
+                if rec["student_id"] != sid:
+                    continue
+                if requested_cycle is not None and deposit_cycle_id(rec) == requested_cycle:
+                    raise DuplicateDepositError(
+                        f"Deposit {rec['deposit_id']} already exists for cycle {requested_cycle} ({sid})."
+                    )
+                if rec["status"] in ("PENDING", "PAID") and not is_deposit_settled(rec, settlements):
+                    raise DuplicateDepositError(
+                        f"Active deposit {rec['deposit_id']} ({rec['status']}) already exists for {sid}."
+                    )
 
-        calc = calculate_deposit(base_rent, flag)
-        seq = sum(1 for d in deposits if d["student_id"] == sid) + 1
-        deposit_id = f"DEP-{allot_dt.isoformat()}-{sid}-{seq}"
-        cyc_id = requested_cycle if requested_cycle is not None else f"CYC-{allot_dt.isoformat()}-{sid}-{seq}"
-        record = {
-            "deposit_id": deposit_id,
-            "cycle_id": cyc_id,
-            "student_id": sid,
-            "room_id": rid,
-            "allotment_date": allot_dt.isoformat(),
-            "is_ac": flag,
-            "room_deposit": fmt_money(calc["room_deposit"]),
-            "ac_deposit": fmt_money(calc["ac_deposit"]),
-            "amount": fmt_money(calc["total_deposit"]),
-            "deadline": deposit_deadline_iso(allot_dt),
-            "paid_at": None,
-            "status": "PENDING",
-        }
-        deposits.append(record)
-        self.store.save(DEPOSITS_FILE, deposits)
-        return record
+            calc = calculate_deposit(base_rent, flag)
+            seq = sum(1 for d in deposits if d["student_id"] == sid) + 1
+            deposit_id = f"DEP-{allot_dt.isoformat()}-{sid}-{seq}"
+            cyc_id = requested_cycle if requested_cycle is not None else f"CYC-{allot_dt.isoformat()}-{sid}-{seq}"
+            record = {
+                "deposit_id": deposit_id,
+                "cycle_id": cyc_id,
+                "student_id": sid,
+                "room_id": rid,
+                "allotment_date": allot_dt.isoformat(),
+                "is_ac": flag,
+                "room_deposit": fmt_money(calc["room_deposit"]),
+                "ac_deposit": fmt_money(calc["ac_deposit"]),
+                "amount": fmt_money(calc["total_deposit"]),
+                "deadline": deposit_deadline_iso(allot_dt),
+                "paid_at": None,
+                "status": "PENDING",
+            }
+            deposits.append(record)
+            self.store.save(DEPOSITS_FILE, deposits)
+            return record
 
     def get_paid_deposit_total(self, student_id: str, *, as_of_date: str | date | None = None) -> Decimal:
         sid = require_non_empty(student_id, "student_id")
@@ -174,86 +176,94 @@ class DepositService:
         pay_dt = parse_datetime(paid_at)
         requested_cycle = require_non_empty(cycle_id, "cycle_id") if cycle_id is not None else None
 
-        deposits = self.store.load(DEPOSITS_FILE)
-        settlements = self.store.load(SETTLEMENTS_FILE)
-        pending = next(
-            (
-                r
-                for r in reversed(deposits)
-                if r["student_id"] == sid
-                and r["status"] == "PENDING"
-                and (requested_cycle is None or deposit_cycle_id(r) == requested_cycle)
-            ),
-            None,
-        )
-        if pending is None:
-            if any(
-                r["student_id"] == sid
-                and r["status"] == "PAID"
-                and not is_deposit_settled(r, settlements)
-                and (requested_cycle is None or deposit_cycle_id(r) == requested_cycle)
-                for r in deposits
-            ):
-                raise DuplicatePaymentError(f"Deposit already PAID for student {sid}.")
-            raise RecordNotFoundError(f"No PENDING deposit found for student {sid}.")
-
-        required = money(pending["amount"])
-        if paid_amt != required:
-            raise InvalidAmountError(
-                f"Deposit payment for {sid} must equal required amount {fmt_money(required)}, got {fmt_money(paid_amt)}."
+        with self.store.transaction():
+            deposits = self.store.load(DEPOSITS_FILE)
+            settlements = self.store.load(SETTLEMENTS_FILE)
+            pending = next(
+                (
+                    r
+                    for r in reversed(deposits)
+                    if r["student_id"] == sid
+                    and r["status"] == "PENDING"
+                    and (requested_cycle is None or deposit_cycle_id(r) == requested_cycle)
+                ),
+                None,
             )
+            if pending is None:
+                if any(
+                    r["student_id"] == sid
+                    and r["status"] == "PAID"
+                    and not is_deposit_settled(r, settlements)
+                    and (requested_cycle is None or deposit_cycle_id(r) == requested_cycle)
+                    for r in deposits
+                ):
+                    raise DuplicatePaymentError(f"Deposit already PAID for student {sid}.")
+                raise RecordNotFoundError(f"No PENDING deposit found for student {sid}.")
 
-        deadline_dt = parse_datetime(pending["deadline"])
-        if pay_dt > deadline_dt:
-            pending["status"] = "EXPIRED"
-            self.store.save(DEPOSITS_FILE, deposits)
-            event = DepositExpiredEvent(
-                deposit_id=pending["deposit_id"],
-                student_id=sid,
-                room_id=pending["room_id"],
-                deadline=pending["deadline"],
-                detected_at=pay_dt.isoformat(timespec="seconds"),
-            )
-            return pending, event
+            if pay_dt.date() < parse_date(pending["allotment_date"]):
+                raise ValidationError(
+                    f"Deposit payment date ({pay_dt.date().isoformat()}) cannot precede allotment date "
+                    f"({pending['allotment_date']})."
+                )
 
-        pending["status"] = "PAID"
-        pending["paid_at"] = pay_dt.isoformat(timespec="seconds")
+            required = money(pending["amount"])
+            if paid_amt != required:
+                raise InvalidAmountError(
+                    f"Deposit payment for {sid} must equal required amount {fmt_money(required)}, got {fmt_money(paid_amt)}."
+                )
 
-        payments = self.store.load(PAYMENTS_FILE)
-        payments.append({
-            "payment_id": f"PAY-DEP-{pending['deposit_id']}",
-            "student_id": sid,
-            "target_type": "DEPOSIT",
-            "target_id": pending["deposit_id"],
-            "record_type": "PAYMENT",
-            "amount": fmt_money(paid_amt),
-            "mode": mode,
-            "timestamp": pending["paid_at"],
-            "original_record_id": None,
-            "reason": "Security deposit acceptance payment",
-        })
-        self.store.save_many({DEPOSITS_FILE: deposits, PAYMENTS_FILE: payments})
-        return pending, None
+            deadline_dt = parse_datetime(pending["deadline"])
+            if pay_dt > deadline_dt:
+                pending["status"] = "EXPIRED"
+                self.store.save(DEPOSITS_FILE, deposits)
+                event = DepositExpiredEvent(
+                    deposit_id=pending["deposit_id"],
+                    student_id=sid,
+                    room_id=pending["room_id"],
+                    deadline=pending["deadline"],
+                    detected_at=pay_dt.isoformat(timespec="seconds"),
+                )
+                return pending, event
+
+            pending["status"] = "PAID"
+            pending["paid_at"] = pay_dt.isoformat(timespec="seconds")
+
+            payments = self.store.load(PAYMENTS_FILE)
+            payments.append({
+                "payment_id": f"PAY-DEP-{pending['deposit_id']}",
+                "student_id": sid,
+                "target_type": "DEPOSIT",
+                "target_id": pending["deposit_id"],
+                "record_type": "PAYMENT",
+                "amount": fmt_money(paid_amt),
+                "mode": mode,
+                "timestamp": pending["paid_at"],
+                "original_record_id": None,
+                "reason": "Security deposit acceptance payment",
+            })
+            self.store.save_many({DEPOSITS_FILE: deposits, PAYMENTS_FILE: payments})
+            return pending, None
 
     def expire_overdue_deposits(self, as_of: str | datetime) -> list[DepositExpiredEvent]:
         """Mark all PENDING deposits past Day 7 23:59:59 as EXPIRED and emit events."""
         cutoff = parse_datetime(as_of)
-        deposits = self.store.load(DEPOSITS_FILE)
-        events: list[DepositExpiredEvent] = []
-        changed = False
-        for rec in deposits:
-            if rec["status"] == "PENDING" and cutoff > parse_datetime(rec["deadline"]):
-                rec["status"] = "EXPIRED"
-                changed = True
-                events.append(
-                    DepositExpiredEvent(
-                        deposit_id=rec["deposit_id"],
-                        student_id=rec["student_id"],
-                        room_id=rec["room_id"],
-                        deadline=rec["deadline"],
-                        detected_at=cutoff.isoformat(timespec="seconds"),
+        with self.store.transaction():
+            deposits = self.store.load(DEPOSITS_FILE)
+            events: list[DepositExpiredEvent] = []
+            changed = False
+            for rec in deposits:
+                if rec["status"] == "PENDING" and cutoff > parse_datetime(rec["deadline"]):
+                    rec["status"] = "EXPIRED"
+                    changed = True
+                    events.append(
+                        DepositExpiredEvent(
+                            deposit_id=rec["deposit_id"],
+                            student_id=rec["student_id"],
+                            room_id=rec["room_id"],
+                            deadline=rec["deadline"],
+                            detected_at=cutoff.isoformat(timespec="seconds"),
+                        )
                     )
-                )
-        if changed:
-            self.store.save(DEPOSITS_FILE, deposits)
-        return events
+            if changed:
+                self.store.save(DEPOSITS_FILE, deposits)
+            return events

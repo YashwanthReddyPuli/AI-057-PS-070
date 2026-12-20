@@ -36,12 +36,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_allot.add_argument("--date", required=True)
     p_allot.add_argument("--base-rent", default=None)
     p_allot.add_argument("--ac", action="store_true")
+    p_allot.add_argument("--cycle-id", default=None)
 
     p_dep = sub.add_parser("pay-deposit", help="Record security deposit payment")
     p_dep.add_argument("--student", required=True)
     p_dep.add_argument("--amount", required=True)
     p_dep.add_argument("--date", required=True)
     p_dep.add_argument("--mode", default="UNSPECIFIED")
+    p_dep.add_argument("--cycle-id", default=None)
 
     p_exp = sub.add_parser("expire-deposits", help="Expire PENDING deposits past Day 7 23:59:59")
     p_exp.add_argument("--date", required=True)
@@ -77,7 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ppay.add_argument("--payment-id", default=None)
     p_ppay.add_argument("--mode", default="UNSPECIFIED")
 
-    p_rev = sub.add_parser("reverse-payment", help="Append compensating reversal for a bill payment")
+    p_rev = sub.add_parser(
+        "reverse-payment",
+        help="Append compensating reversal for a bill or penalty payment",
+        description="Append compensating reversal for a bill or penalty payment",
+    )
     p_rev.add_argument("--payment-id", required=True)
     p_rev.add_argument("--reason", required=True)
     p_rev.add_argument("--date", required=True)
@@ -97,6 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--notice-days", type=int, required=True)
     p_set.add_argument("--damages", default="0.00")
     p_set.add_argument("--forfeiture-order", choices=VALID_ORDERS, default=OPTION_A_PRE_DUES)
+    p_set.add_argument("--cycle-id", default=None)
 
     p_rep = sub.add_parser("report", help="Print formatted report to stdout")
     p_rep.add_argument("--type", choices=("occupancy", "allotment", "bills", "dues", "settlements"), required=True)
@@ -119,11 +126,17 @@ def _dispatch(args: argparse.Namespace, coord: IntegrationCoordinator, reports: 
             args.date,
             base_rent=args.base_rent,
             is_ac=args.ac if args.base_rent is not None else None,
+            cycle_id=args.cycle_id,
         )
-        return f"DEPOSIT CREATED {rec['deposit_id']} student={rec['student_id']} amount={rec['amount']} deadline={rec['deadline']}"
+        return (
+            f"DEPOSIT CREATED {rec['deposit_id']} cycle={rec['cycle_id']} "
+            f"student={rec['student_id']} amount={rec['amount']} deadline={rec['deadline']}"
+        )
 
     if cmd == "pay-deposit":
-        rec, event = coord.pay_deposit(args.student, args.amount, args.date, mode=args.mode)
+        rec, event = coord.pay_deposit(
+            args.student, args.amount, args.date, mode=args.mode, cycle_id=args.cycle_id
+        )
         if event is not None:
             return f"DEPOSIT EXPIRED {rec['deposit_id']} student={rec['student_id']} room={event.room_id} deadline={event.deadline}"
         return f"DEPOSIT PAID {rec['deposit_id']} student={rec['student_id']} amount={rec['amount']}"
@@ -202,11 +215,13 @@ def _dispatch(args: argparse.Namespace, coord: IntegrationCoordinator, reports: 
             args.notice_days,
             args.damages,
             forfeiture_order=args.forfeiture_order,
+            cycle_id=args.cycle_id,
         )
         return (
             f"SETTLEMENT {s['settlement_id']} student={s['student_id']} date={s['vacate_date']} "
             f"deposit={s['deposit']} forfeiture={s['forfeiture']} dues={s['dues']} "
-            f"damages={s['damages']} refund={s['refund']} status={s['status']}"
+            f"recovered={s.get('recovered_amount', '0.00')} damages={s['damages']} "
+            f"refund={s['refund']} status={s['status']}"
         )
 
     if cmd == "report":

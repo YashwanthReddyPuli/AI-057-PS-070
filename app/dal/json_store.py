@@ -3,16 +3,35 @@
 from __future__ import annotations
 
 import calendar
+import contextlib
 import json
 import os
 import re
 import tempfile
+import threading
+import time
+from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
 from app.exceptions import InvalidAmountError, StorageCorruptionError, ValidationError
+
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_THREAD_LOCK_DEPTH: dict[tuple[int, Path], int] = {}
+LOCK_FILE = ".ps070.lock"
+LOCK_TIMEOUT_SECONDS = 5.0
+
+
+def _get_path_lock(resolved_dir: Path) -> threading.RLock:
+    with _LOCK_REGISTRY_GUARD:
+        lock = _PATH_LOCKS.get(resolved_dir)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[resolved_dir] = lock
+        return lock
 
 TWO_PLACES = Decimal("0.01")
 MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -175,6 +194,57 @@ class JsonStore:
     def path_for(self, filename: str) -> Path:
         return self.data_dir / filename
 
+    @contextlib.contextmanager
+    def transaction(self, *, timeout_seconds: float = LOCK_TIMEOUT_SECONDS) -> Iterator[None]:
+        """Serialize read-modify-write operations across threads and processes via a lockfile."""
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        resolved = self.data_dir.resolve()
+        thread_key = (threading.get_ident(), resolved)
+        path_lock = _get_path_lock(resolved)
+
+        with path_lock:
+            depth = _THREAD_LOCK_DEPTH.get(thread_key, 0)
+            if depth > 0:
+                _THREAD_LOCK_DEPTH[thread_key] = depth + 1
+                try:
+                    yield
+                finally:
+                    _THREAD_LOCK_DEPTH[thread_key] = depth
+                return
+
+            lock_path = self.data_dir / LOCK_FILE
+            deadline = time.monotonic() + timeout_seconds
+            fd: int | None = None
+            while True:
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(fd, f"{os.getpid()}".encode("ascii"))
+                    break
+                except FileExistsError as exc:
+                    if time.monotonic() >= deadline:
+                        raise StorageCorruptionError(
+                            f"Timed out waiting for storage lock {lock_path}."
+                        ) from exc
+                    time.sleep(0.01)
+                except OSError as exc:
+                    raise StorageCorruptionError(f"Failed acquiring storage lock {lock_path}: {exc}") from exc
+
+            _THREAD_LOCK_DEPTH[thread_key] = 1
+            try:
+                yield
+            finally:
+                _THREAD_LOCK_DEPTH.pop(thread_key, None)
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    if lock_path.exists():
+                        lock_path.unlink()
+                except OSError:
+                    pass
+
     def load(self, filename: str) -> list[dict[str, Any]]:
         """Read a JSON array file; return [] if the file does not exist yet."""
         path = self.path_for(filename)
@@ -254,12 +324,23 @@ class JsonStore:
                         if target.exists():
                             target.unlink()
                     else:
-                        fd, rb_tmp = tempfile.mkstemp(prefix=f".{filename}.rb.", suffix=".tmp", dir=str(self.data_dir))
-                        with os.fdopen(fd, "wb") as fh:
-                            fh.write(orig_bytes)
-                            fh.flush()
-                            os.fsync(fh.fileno())
-                        os.replace(rb_tmp, target)
+                        rb_tmp: str | None = None
+                        try:
+                            fd, rb_tmp = tempfile.mkstemp(
+                                prefix=f".{filename}.rb.", suffix=".tmp", dir=str(self.data_dir)
+                            )
+                            with os.fdopen(fd, "wb") as fh:
+                                fh.write(orig_bytes)
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            os.replace(rb_tmp, target)
+                            rb_tmp = None
+                        finally:
+                            if rb_tmp and os.path.exists(rb_tmp):
+                                try:
+                                    os.unlink(rb_tmp)
+                                except OSError:
+                                    pass
                 except OSError as rb_exc:
                     rollback_errors.append(f"{filename}: {rb_exc}")
             for filename in staged:

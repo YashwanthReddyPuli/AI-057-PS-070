@@ -113,7 +113,7 @@ class ReportService:
         )
 
     def _dues_rows_as_of(self, as_of_date: date, *, hold_only: bool) -> list[list[str]]:
-        """Recompute unpaid bills, net penalties, and HOLD strictly from records <= as_of_date."""
+        """Recompute unpaid bills, net penalties, recovered debt, and HOLD strictly <= as_of_date."""
         dues_by_student = PenaltyAndDuesService(self.store).compute_dues_as_of(as_of_date)
         rows: list[list[str]] = []
         for sid, rec in dues_by_student.items():
@@ -123,11 +123,18 @@ class ReportService:
                 continue
             if not hold_only and total_due <= Decimal("0.00"):
                 continue
-            rows.append([sid, rec["unpaid_bills"], rec["penalties"], rec["current_dues"], rec["hold_status"]])
+            rows.append([
+                sid,
+                rec["unpaid_bills"],
+                rec["penalties"],
+                rec.get("recovered", "0.00"),
+                rec["current_dues"],
+                rec["hold_status"],
+            ])
         return rows
 
     def dues_report(self, *, as_of: str | None = None, hold_only: bool = False) -> str:
-        """Outstanding dues and penalties; recomputes historically when as_of is supplied."""
+        """Outstanding dues, penalties, and settlement recovery; recomputes when as_of is supplied."""
         if as_of:
             rows = self._dues_rows_as_of(parse_date(as_of), hold_only=hold_only)
         else:
@@ -143,12 +150,13 @@ class ReportService:
                     rec["student_id"],
                     rec.get("unpaid_bills", "0.00"),
                     rec.get("penalties", "0.00"),
+                    rec.get("recovered", "0.00"),
                     rec["current_dues"],
                     rec["hold_status"],
                 ])
         if not rows:
             return "No outstanding dues found."
-        return _render_table(["Student", "Unpaid Bills", "Penalties", "Total Dues", "HOLD"], rows)
+        return _render_table(["Student", "Unpaid Bills", "Penalties", "Recovered", "Total Dues", "HOLD"], rows)
 
     def settlements_report(self, *, as_of: str | None = None, status: str | None = None) -> str:
         """Permanent vacating settlements effective on or before as_of (when supplied)."""
@@ -170,6 +178,7 @@ class ReportService:
                 s["deposit"],
                 s["forfeiture"],
                 s["dues"],
+                s.get("recovered_amount", "0.00"),
                 s["damages"],
                 s["refund"],
                 s["status"],
@@ -177,6 +186,6 @@ class ReportService:
             for s in filtered
         ]
         return _render_table(
-            ["Student", "Date", "Deposit", "Forfeiture", "Dues", "Damages", "Refund", "Status"],
+            ["Student", "Date", "Deposit", "Forfeiture", "Dues", "Recovered", "Damages", "Refund", "Status"],
             rows,
         )

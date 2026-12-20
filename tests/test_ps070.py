@@ -9,17 +9,19 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal
 from pathlib import Path
 from unittest import mock
 
-from app.cli.main import main as cli_main
+from app.cli.main import build_parser, main as cli_main
 from app.dal.json_store import (
     BILLS_FILE,
     DEPOSITS_FILE,
     INTERNAL_TIMEZONE,
+    LOCK_FILE,
     PAYMENTS_FILE,
     PENALTIES_FILE,
     SETTLEMENTS_FILE,
@@ -518,7 +520,7 @@ class TestPS070Member3(unittest.TestCase):
         self.coord.pay_bill(b_part["bill_id"], "1500.00", "2026-09-08T10:00:00")
         self.coord.pay_bill(b_part["bill_id"], "500.00", "2026-09-11T09:00:00")
 
-        # Paid on time, then reversed -> counts from due date (6 days on Sept 16)
+        # Paid on time (Sept 10), then reversed (Sept 12) -> event-based: Sept 11-12 covered, Sept 13-16 unpaid = 4 days
         b_rev = self.coord.generate_bill(
             "SREV", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
         )
@@ -534,8 +536,8 @@ class TestPS070Member3(unittest.TestCase):
         created = {p["bill_id"]: p for p in self.coord.apply_penalties("2026-09-16")}
         self.assertNotIn(b_ontime["bill_id"], created)
         self.assertEqual(created[b_part["bill_id"]]["amount"], "10.00")
-        self.assertEqual(created[b_rev["bill_id"]]["days_late"], 6)
-        self.assertEqual(created[b_rev["bill_id"]]["amount"], "60.00")
+        self.assertEqual(created[b_rev["bill_id"]]["days_late"], 4)
+        self.assertEqual(created[b_rev["bill_id"]]["amount"], "40.00")
         self.assertEqual(created[b_cap["bill_id"]]["amount"], "60.00")
 
         # Assess on Oct 25 -> cap hits Rs 300.00; repeat on Oct 30 is idempotent
@@ -553,11 +555,12 @@ class TestPS070Member3(unittest.TestCase):
         p1 = self.coord.apply_penalties("2026-09-16")
         self.assertEqual(p1[0]["amount"], "50.00")
 
+        # Reversal effective Sept 17: Sept 11-15 (5 days) + Sept 18 (1 day) = 6 days (Rs 60.00)
         self.coord.reverse_payment(pay["payment_id"], "Chargeback", "2026-09-17T10:00:00")
         p2 = self.coord.apply_penalties("2026-09-18")
-        self.assertEqual(p2[0]["days_late"], 8)
-        self.assertEqual(p2[0]["amount"], "80.00")
-        self.assertEqual(self.coord.dues.get_student_dues("SREV2")["penalties"], "80.00")
+        self.assertEqual(p2[0]["days_late"], 6)
+        self.assertEqual(p2[0]["amount"], "60.00")
+        self.assertEqual(self.coord.dues.get_student_dues("SREV2")["penalties"], "60.00")
 
     # --- Part B: Historical vacating settlement ---
 
@@ -886,8 +889,293 @@ class TestPS070Member3(unittest.TestCase):
         self.assertIn("50.00", dues_out)
         set_out = run_cli("settle-vacate", "--student", "SCLI", "--date", "2026-09-20", "--notice-days", "7")
         self.assertIn("refund=7950.00", set_out)
+        self.assertIn("recovered=50.00", set_out)
         srep_out = run_cli("report", "--type", "settlements", "--date", "2026-09-25")
         self.assertIn("SCLI", srep_out)
+        self.assertIn("Recovered", srep_out)
+
+    # --- Final Accounting Audit: Parts A-G ---
+
+    def test_final_a_full_and_partial_recovery_across_cycles(self) -> None:
+        # Full recovery in Cycle 1 must NOT be recovered again in Cycle 2
+        self.coord.on_allotment("SREC", "R1", "2026-08-01", base_rent="5000", is_ac=False)
+        self.coord.pay_deposit("SREC", "10000.00", "2026-08-02T10:00:00")
+        b1 = self.coord.generate_bill(
+            "SREC", "2026-08", "2000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.apply_penalties("2026-09-12")  # Rs 20.00 penalty
+
+        s1 = self.coord.on_permanent_vacate("SREC", "2026-09-12", notice_days=7)
+        self.assertEqual(s1["dues"], "2020.00")
+        self.assertEqual(s1["recovered_amount"], "2020.00")
+        self.assertEqual(s1["refund"], "7980.00")
+        self.assertEqual(len(s1["recoveries"]), 2)
+        self.assertEqual(self.coord.billing.get_bill_balance(b1["bill_id"]), Decimal("0.00"))
+        self.assertEqual(self.coord.dues.get_penalty_balance(b1["bill_id"]), Decimal("0.00"))
+
+        # Original bill total preserved intact (never deleted or rewritten)
+        orig_bill = next(b for b in self.coord.store.load(BILLS_FILE) if b["bill_id"] == b1["bill_id"])
+        self.assertEqual(orig_bill["total"], "2000.00")
+
+        # Historical dues report: before settlement shows 2020 unpaid; on/after settlement shows 0 unpaid
+        r_before = self.reports.dues_report(as_of="2026-09-11")
+        self.assertIn("2000.00", r_before)
+        self.assertEqual(self.reports.dues_report(as_of="2026-09-12"), "No outstanding dues found.")
+
+        # Recovery records cannot be reversed as normal payments or overpaid
+        rec_id = s1["recoveries"][0]["recovery_id"]
+        with self.assertRaises(RecordNotFoundError):
+            self.coord.reverse_payment(rec_id, "Illegal reversal", "2026-09-13T10:00:00")
+        with self.assertRaises(InvalidAmountError):
+            self.coord.pay_bill(b1["bill_id"], "10.00", "2026-09-13T10:00:00")
+
+        # Cycle 2: only new Oct bill (1000.00) is recovered
+        self.coord.on_allotment("SREC", "R2", "2026-10-01", base_rent="4000", is_ac=False)
+        self.coord.pay_deposit("SREC", "8000.00", "2026-10-02T10:00:00")
+        self.coord.generate_bill(
+            "SREC", "2026-10", "1000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        s2 = self.coord.on_permanent_vacate("SREC", "2026-11-10", notice_days=7)
+        self.assertEqual(s2["dues"], "1000.00")
+        self.assertEqual(s2["recovered_amount"], "1000.00")
+        self.assertEqual(s2["refund"], "7000.00")
+
+        # Partial recovery: deposit 5000, damages 1000, dues 6000 -> recovers 4000, leaves 2000 open
+        self.coord.on_allotment("SPREC", "R3", "2026-08-01", base_rent="2500", is_ac=False)
+        self.coord.pay_deposit("SPREC", "5000.00", "2026-08-02T10:00:00")
+        b_p = self.coord.generate_bill(
+            "SPREC", "2026-08", "6000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        sp = self.coord.on_permanent_vacate("SPREC", "2026-09-10", notice_days=7, damage_charges="1000")
+        self.assertEqual(sp["recovered_amount"], "4000.00")
+        self.assertEqual(sp["recoverable_balance"], "2000.00")
+        self.assertEqual(self.coord.billing.get_bill_balance(b_p["bill_id"]), Decimal("2000.00"))
+        dues_rep = self.reports.dues_report()
+        self.assertIn("4000.00", dues_rep)
+        self.assertIn("2000.00", dues_rep)
+
+    def test_final_a_post_settlement_reversal_does_not_double_recover(self) -> None:
+        self.coord.on_allotment("SPOST", "R1", "2026-08-01", base_rent="5000", is_ac=False)
+        self.coord.pay_deposit("SPOST", "10000.00", "2026-08-02T10:00:00")
+        bill = self.coord.generate_bill(
+            "SPOST", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        pre_pay = self.coord.pay_bill(bill["bill_id"], "1000.00", "2026-09-05T10:00:00")
+        s1 = self.coord.on_permanent_vacate("SPOST", "2026-09-10", notice_days=7)
+        self.assertEqual(s1["recovered_amount"], "2000.00")  # remaining 2000 recovered
+
+        # Later reversal of pre_pay re-opens ONLY 1000.00 (never the 2000.00 already recovered)
+        self.coord.reverse_payment(pre_pay["payment_id"], "Late bank reversal", "2026-09-15T10:00:00")
+        self.assertEqual(self.coord.billing.get_bill_balance(bill["bill_id"]), Decimal("1000.00"))
+        dues = self.coord.dues.get_student_dues("SPOST")
+        self.assertEqual(dues["current_dues"], "1000.00")
+        self.assertEqual(dues["recovered"], "2000.00")
+
+    def test_final_b_settle_pending_expired_future_paid_and_ambiguous_cycles(self) -> None:
+        # Cycle 1 paid & settled
+        self.coord.on_allotment("SCYC", "R1", "2026-07-01", base_rent="4000", is_ac=False, cycle_id="C1")
+        self.coord.pay_deposit("SCYC", "8000.00", "2026-07-02T10:00:00", cycle_id="C1")
+        self.coord.on_permanent_vacate("SCYC", "2026-07-31", notice_days=7, cycle_id="C1")
+
+        # Cycle 2 PENDING -> must NOT be blocked by Cycle 1 settlement; deposit = 0.00
+        self.coord.on_allotment("SCYC", "R2", "2026-08-01", base_rent="4000", is_ac=False, cycle_id="C2")
+        s2 = self.coord.on_permanent_vacate("SCYC", "2026-08-05", notice_days=7)
+        self.assertEqual(s2["cycle_id"], "C2")
+        self.assertEqual(s2["deposit"], "0.00")
+        self.assertEqual(s2["deposit_status_at_settlement"], "PENDING")
+        with self.assertRaises(AlreadySettledError):
+            self.coord.on_permanent_vacate("SCYC", "2026-08-06", notice_days=7, cycle_id="C2")
+
+        # Cycle 3 EXPIRED -> deposit = 0.00
+        self.coord.on_allotment("SCYC", "R3", "2026-09-01", base_rent="4000", is_ac=False, cycle_id="C3")
+        self.coord.expire_deposits("2026-09-10T00:00:00")
+        s3 = self.coord.on_permanent_vacate("SCYC", "2026-09-12", notice_days=7)
+        self.assertEqual(s3["cycle_id"], "C3")
+        self.assertEqual(s3["deposit"], "0.00")
+        self.assertEqual(s3["deposit_status_at_settlement"], "EXPIRED")
+
+        # Deposit paid AFTER vacate_date -> excluded (0.00)
+        self.coord.on_allotment("SFUT", "R1", "2026-08-01", base_rent="4000", is_ac=False, cycle_id="CF1")
+        self.coord.pay_deposit("SFUT", "8000.00", "2026-08-06T10:00:00", cycle_id="CF1")
+        sf = self.coord.on_permanent_vacate("SFUT", "2026-08-05", notice_days=7)
+        self.assertEqual(sf["deposit"], "0.00")
+        self.assertEqual(sf["deposit_status_at_settlement"], "PAID_AFTER_VACATE")
+
+        # Multiple unsettled cycles (injected legacy/multi-cycle state) -> ambiguous without cycle_id
+        self.coord.on_allotment("SAMB", "R1", "2026-08-01", base_rent="4000", is_ac=False, cycle_id="A1")
+        deps = self.coord.store.load(DEPOSITS_FILE)
+        deps.append({
+            "deposit_id": "DEP-AMB-2",
+            "cycle_id": "A2",
+            "student_id": "SAMB",
+            "room_id": "R2",
+            "allotment_date": "2026-09-01",
+            "is_ac": False,
+            "room_deposit": "8000.00",
+            "ac_deposit": "0.00",
+            "amount": "8000.00",
+            "deadline": "2026-09-08T23:59:59",
+            "paid_at": "2026-09-02T10:00:00",
+            "status": "PAID",
+        })
+        self.coord.store.save(DEPOSITS_FILE, deps)
+        with self.assertRaises(ValidationError):
+            self.coord.on_permanent_vacate("SAMB", "2026-09-10", notice_days=7)
+        sa2 = self.coord.on_permanent_vacate("SAMB", "2026-09-10", notice_days=7, cycle_id="A2")
+        self.assertEqual(sa2["cycle_id"], "A2")
+        self.assertEqual(sa2["deposit"], "8000.00")
+
+    def test_final_c_event_based_reversals_and_chronology(self) -> None:
+        bill = self.coord.generate_bill(
+            "SC_REV", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        # Same-date payment & reversal -> net 0 effect on due date -> all 6 days late (Sept 11-16)
+        p_same = self.coord.pay_bill(bill["bill_id"], "3000.00", "2026-09-10T09:00:00")
+        with self.assertRaises(ValidationError):
+            self.coord.reverse_payment(p_same["payment_id"], "Too early", "2026-09-10T08:59:59")
+        self.coord.reverse_payment(p_same["payment_id"], "Same day bounce", "2026-09-10T11:00:00")
+        pen = self.coord.apply_penalties("2026-09-16")
+        self.assertEqual(pen[0]["days_late"], 6)
+        self.assertEqual(pen[0]["amount"], "60.00")
+
+        # Partial payment Sept 12 (1000), reversal Sept 14, second payment Sept 15 (3000)
+        b2 = self.coord.generate_bill(
+            "SC_MULT", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        pm1 = self.coord.pay_bill(b2["bill_id"], "1000.00", "2026-09-12T10:00:00")
+        self.coord.reverse_payment(pm1["payment_id"], "Returned", "2026-09-14T10:00:00")
+        self.coord.pay_bill(b2["bill_id"], "3000.00", "2026-09-15T10:00:00")
+        created = {p["bill_id"]: p for p in self.coord.apply_penalties("2026-09-20")}
+        self.assertEqual(created[b2["bill_id"]]["days_late"], 5)
+        self.assertEqual(created[b2["bill_id"]]["amount"], "50.00")
+
+    def test_final_d_penalty_payment_before_assessment_and_chronology(self) -> None:
+        bill = self.coord.generate_bill(
+            "SPEN", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"}
+        )
+        self.coord.apply_penalties("2026-09-11")  # Rs 10.00
+        self.coord.apply_penalties("2026-09-20")  # Rs 100.00
+
+        # Payment before earliest assessment rejected
+        with self.assertRaises(ValidationError):
+            self.coord.pay_penalty(bill["bill_id"], "10.00", "2026-09-10T23:59:59+05:30")
+
+        # Overpaying the assessed balance as of 2026-09-15 (only 10.00 existed then) rejected
+        with self.assertRaises(InvalidAmountError):
+            self.coord.pay_penalty(bill["bill_id"], "50.00", "2026-09-15T10:00:00")
+
+        # Payment on assessment date succeeds; reversal and re-payment succeed
+        pp1 = self.coord.pay_penalty(bill["bill_id"], "10.00", "2026-09-11T12:00:00")
+        with self.assertRaises(ValidationError):
+            self.coord.reverse_payment(pp1["payment_id"], "Bad time", "2026-09-11T11:00:00")
+        self.coord.reverse_payment(pp1["payment_id"], "Failed", "2026-09-12T12:00:00")
+        self.coord.pay_penalty(bill["bill_id"], "40.00", "2026-09-20T12:00:00")
+
+        self.assertIn("10.00", self.reports.dues_report(as_of="2026-09-12"))
+        self.assertIn("60.00", self.reports.dues_report(as_of="2026-09-20"))
+
+    def test_final_e_chronology_validations(self) -> None:
+        # Deposit payment before allotment date rejected
+        self.coord.on_allotment("SCHR", "R1", "2026-08-10", base_rent="4000", is_ac=False)
+        with self.assertRaises(ValidationError):
+            self.coord.pay_deposit("SCHR", "8000.00", "2026-08-09T23:59:59+05:30")
+
+        # Vacate date before allotment date rejected
+        with self.assertRaises(ValidationError):
+            self.coord.on_permanent_vacate("SCHR", "2026-08-09", notice_days=7)
+
+        # Bill due_date before billing month rejected
+        with self.assertRaises(ValidationError):
+            self.coord.generate_bill(
+                "SCHR", "2026-08", "3000", {"mess_fee": "0", "rebate": "0", "guest": "0", "extras": "0"},
+                due_date="2026-07-31",
+            )
+
+    def test_final_f_staging_rollback_error_and_concurrency_lock(self) -> None:
+        store = JsonStore(self.data_dir)
+        store.save(DEPOSITS_FILE, [{"deposit_id": "KEEP"}])
+
+        # Staging failure (non-serializable object) touches nothing and leaves no .tmp files
+        with self.assertRaises(StorageCorruptionError):
+            store.save_many({
+                DEPOSITS_FILE: [{"deposit_id": "CHANGED"}],
+                PAYMENTS_FILE: [{"bad": object()}],
+            })
+        self.assertEqual(store.load(DEPOSITS_FILE), [{"deposit_id": "KEEP"}])
+        self.assertFalse((self.data_dir / PAYMENTS_FILE).exists())
+        self.assertEqual(list(self.data_dir.glob("*.tmp")), [])
+
+        # Rollback failure is explicitly reported
+        real_replace = os.replace
+        call_count = 0
+
+        def fail_second_and_rollback(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise OSError("Simulated write+rollback error")
+            real_replace(src, dst)
+
+        with mock.patch("app.dal.json_store.os.replace", side_effect=fail_second_and_rollback):
+            with self.assertRaises(StorageCorruptionError) as ctx:
+                store.save_many({
+                    DEPOSITS_FILE: [{"deposit_id": "NEW"}],
+                    PAYMENTS_FILE: [{"payment_id": "NEW"}],
+                })
+        self.assertIn("rollback errors:", str(ctx.exception))
+        self.assertEqual(list(self.data_dir.glob("*.tmp")), [])
+
+        # Concurrent writes serialized by transaction() lose zero updates and clean up lockfile
+        conc_dir = self.data_dir / "conc"
+        conc_store = JsonStore(conc_dir)
+        errors: list[Exception] = []
+
+        def worker(idx: int) -> None:
+            try:
+                for j in range(10):
+                    with conc_store.transaction():
+                        recs = conc_store.load(PAYMENTS_FILE)
+                        recs.append({"id": f"{idx}-{j}"})
+                        conc_store.save(PAYMENTS_FILE, recs)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(conc_store.load(PAYMENTS_FILE)), 40)
+        self.assertFalse((conc_dir / LOCK_FILE).exists())
+
+    def test_final_g_cli_cycle_id_and_reverse_help(self) -> None:
+        parser = build_parser()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            try:
+                parser.parse_args(["reverse-payment", "--help"])
+            except SystemExit:
+                pass
+        help_text = buf.getvalue().lower()
+        self.assertIn("bill", help_text)
+        self.assertIn("penalty", help_text)
+
+        def run_cli(*args: str) -> str:
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli_main(["--data-dir", str(self.data_dir), *args])
+            self.assertEqual(code, 0, f"CLI failed for {args}: {err.getvalue()}")
+            return out.getvalue()
+
+        r1 = run_cli(
+            "register-allotment", "--student", "SGC", "--room", "R1", "--date", "2026-08-01",
+            "--base-rent", "4000", "--cycle-id", "TERM-1",
+        )
+        self.assertIn("cycle=TERM-1", r1)
+        run_cli("pay-deposit", "--student", "SGC", "--amount", "8000", "--date", "2026-08-02T10:00:00", "--cycle-id", "TERM-1")
+        s1 = run_cli("settle-vacate", "--student", "SGC", "--date", "2026-08-31", "--notice-days", "7", "--cycle-id", "TERM-1")
+        self.assertIn("refund=8000.00", s1)
 
 
 if __name__ == "__main__":
